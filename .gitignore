@@ -14,8 +14,9 @@ bridge/*.log
 bridge/notify.json
 # Saved on-screen position of the desktop usage widget
 bridge/.usage_widget_pos
-# Claude usage snapshot the bridge writes for the widget to read
+# Claude/ChatGPT usage snapshot the bridge writes for the widget to read
 bridge/usage_state.json
+bridge/usage_state.tmp
 
 # ── Not part of this project ─────────────────────────────────────────────────
 Ref-xiaozhi-esp32-main/
@@ -25,3 +26,13 @@ Workstation-BIOS-RAM-Fix-Guide.md
 
 # iPhone remote: per-machine calibration
 remote/remote_config.json
+# Status-line tap: local log and machine-specific delegate command
+bridge/statusline_tap.log
+bridge/statusline_tap.json
+bridge/usage_state.sl.tmp
+# Desk presence: downloaded models, your face signatures (biometric - never commit), local settings, log
+presence/models/
+presence/face_db/
+presence/config.json
+presence/*.log
+presence/state.json

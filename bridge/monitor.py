@@ -14,15 +14,23 @@ Each assistant message contains:
 """
 import datetime
 import json
+import os
+import queue
 import re
+import shutil
 import sqlite3
+import subprocess
+import threading
 import time
+import urllib.error
 import urllib.request
 import psutil
 from pathlib import Path
 
 
 CLAUDE_NAMES = {"claude", "claude.exe"}
+# Folder refresh_token.py runs `claude -p` from; its project slug contains this name.
+REFRESH_SLUG = "claude-token-refresh"
 # VS Code is intentionally excluded: its background CPU (IntelliSense, extensions,
 # language servers) constantly exceeds the 15% threshold and causes false "thinking"
 # triggers. Only the Claude Code CLI process itself is a reliable signal.
@@ -52,6 +60,11 @@ class ClaudeMonitor:
         # Usage limits cache (from claude.ai OAuth)
         self._usage: dict = {}
         self._usage_ts: float = 0.0
+        self._usage_retry_at: float = 0.0     # wall-clock: no Claude usage call before this
+        self._usage_429_streak: int = 0       # consecutive 429s (drives exponential backoff)
+        self._sl_applied_ts: float = 0.0      # last status-line snapshot merged in
+        self._sl_checked: float = 0.0
+        self._load_shared_usage()             # survive restarts (last values + backoff)
         # Permission/attention notifications (written by notify_hook.py).
         # Start at 0 and rely on the freshness window in pop_notification: a prompt
         # that fired during a restart/reboot still buzzes on reconnect, while stale
@@ -61,6 +74,10 @@ class ClaudeMonitor:
         # ChatGPT / Codex rate-limit cache
         self._codex_usage: dict = {}
         self._codex_usage_ts: float = 0.0
+        # Live ChatGPT limits (read via the app's codex.exe app-server, off-thread)
+        self._codex_live: dict = {}
+        self._codex_live_next: float = 0.0     # monotonic time of the next live read
+        self._codex_live_busy: bool = False
 
     # ── Status ────────────────────────────────────────────────────────────────
 
@@ -379,9 +396,123 @@ class ClaudeMonitor:
         except Exception:
             return None
 
+    _CODEX_LIVE_TTL = 120.0       # re-read live limits every 2 min
+    _CODEX_LIVE_RETRY = 300.0     # back off 5 min after a failed live read
+    _CODEX_LIVE_MAX_AGE = 900.0   # trust a live snapshot for up to 15 min
+
     def get_codex_usage(self) -> dict:
-        """ChatGPT/Codex rate limits from the newest ~/.codex rollout's rate_limits
-        (primary=5h window, secondary=weekly). Cached 60s; {} if unavailable."""
+        """ChatGPT/Codex rate limits {sess_pct, sess_reset_min, week_pct, week_reset,
+        plan, reached, live, as_of}.
+
+        Primary source is a LIVE read from the ChatGPT app's bundled codex.exe
+        (`app-server` -> account/rateLimits/read), refreshed in a background thread so
+        callers never block. The rollout logs are only a fallback: they hold the limits
+        as of the last LOCAL Codex turn, so usage on the web/phone/other machines never
+        shows up there (that's how a stale 78% hid an exhausted weekly limit)."""
+        now = time.monotonic()
+        if not self._codex_live_busy and now >= self._codex_live_next:
+            self._codex_live_busy = True
+            threading.Thread(target=self._refresh_codex_live, daemon=True).start()
+        live = self._codex_live
+        if live and time.time() - live.get("as_of", 0) < self._CODEX_LIVE_MAX_AGE:
+            return live
+        return self._codex_usage_from_rollout()
+
+    def _refresh_codex_live(self) -> None:
+        try:
+            snap = self._read_codex_live_limits()
+            if snap:
+                self._codex_live = snap
+                self._codex_live_next = time.monotonic() + self._CODEX_LIVE_TTL
+                self._write_shared(gpt=snap, gpt_ts=time.time())
+                print(f"[Monitor] ChatGPT live: 5h {snap['sess_pct']}%  "
+                      f"week {snap['week_pct']}%" + (f"  ({snap['reached']})" if snap["reached"] else ""))
+                return
+        except Exception as e:
+            print(f"[Monitor] ChatGPT live read failed: {e}")
+        finally:
+            self._codex_live_busy = False
+        self._codex_live_next = time.monotonic() + self._CODEX_LIVE_RETRY
+
+    @staticmethod
+    def _codex_exe():
+        """The ChatGPT app's bundled codex.exe (newest build), else a `codex` on PATH."""
+        base = Path(os.environ.get("LOCALAPPDATA", "")) / "OpenAI" / "Codex" / "bin"
+        exes = list(base.glob("*/codex.exe"))
+        if exes:
+            return str(max(exes, key=lambda p: p.stat().st_mtime))
+        return shutil.which("codex")
+
+    def _read_codex_live_limits(self) -> dict:
+        """One read-only JSON-RPC exchange with `codex app-server` over stdio:
+        initialize -> initialized -> account/rateLimits/read. ~1 s."""
+        exe = self._codex_exe()
+        if not exe:
+            return {}
+        p = subprocess.Popen([exe, "app-server"], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             text=True, encoding="utf-8", errors="replace",
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        q: queue.Queue = queue.Queue()
+
+        def _reader():
+            for line in p.stdout:
+                q.put(line)
+        threading.Thread(target=_reader, daemon=True).start()
+
+        def send(msg):
+            p.stdin.write(json.dumps(msg) + "\n")
+            p.stdin.flush()
+
+        def wait(msg_id, timeout=15.0):
+            end = time.monotonic() + timeout
+            while (left := end - time.monotonic()) > 0:
+                try:
+                    line = q.get(timeout=left)
+                except queue.Empty:
+                    break
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if msg.get("id") == msg_id:
+                    return msg
+            return None
+
+        try:
+            send({"id": 1, "method": "initialize",
+                  "params": {"clientInfo": {"name": "stopwatch_bridge", "version": "1.0"}}})
+            if not wait(1):
+                return {}
+            send({"method": "initialized"})
+            send({"id": 2, "method": "account/rateLimits/read"})
+            resp = wait(2)
+        finally:
+            try:
+                p.kill()
+                p.wait(timeout=3)
+            except Exception:
+                pass
+        rl = ((resp or {}).get("result") or {}).get("rateLimits") or {}
+        prim, sec = rl.get("primary") or {}, rl.get("secondary") or {}
+        if not (prim or sec):
+            return {}
+        return {
+            "sess_pct": int(round(prim.get("usedPercent") or 0)),
+            "sess_reset_min": self._mins_until_ts(prim.get("resetsAt")),
+            "week_pct": int(round(sec.get("usedPercent") or 0)),
+            "week_reset": self._fmt_reset_ts(sec.get("resetsAt")),
+            "plan": rl.get("planType") or "",
+            "reached": rl.get("rateLimitReachedType") or "",
+            "live": True,
+            "as_of": time.time(),
+        }
+
+    def _codex_usage_from_rollout(self) -> dict:
+        """Fallback: rate_limits from the newest ~/.codex rollout (primary=5h,
+        secondary=weekly). Stale by design (last local turn only), so it is flagged
+        live=False with its snapshot time, and any window whose reset time has passed
+        since the snapshot is shown as 0%. Cached 60s; {} if unavailable."""
         if self._codex_usage and time.monotonic() - self._codex_usage_ts < 60.0:
             return self._codex_usage
         root = Path.home() / ".codex" / "sessions"
@@ -414,12 +545,28 @@ class ClaudeMonitor:
                     continue
                 prim = rl.get("primary") or {}
                 sec = rl.get("secondary") or {}
+
+                def pct(w):   # a window that reset since the snapshot restarts at 0
+                    try:
+                        if float(w.get("resets_at")) < time.time():
+                            return 0
+                    except (TypeError, ValueError):
+                        pass
+                    return int(round(w.get("used_percent", 0)))
+                try:
+                    as_of = datetime.datetime.fromisoformat(
+                        str(o.get("timestamp", "")).replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    as_of = 0.0
                 self._codex_usage = {
-                    "sess_pct": int(round(prim.get("used_percent", 0))),
+                    "sess_pct": pct(prim),
                     "sess_reset_min": self._mins_until_ts(prim.get("resets_at")),
-                    "week_pct": int(round(sec.get("used_percent", 0))),
+                    "week_pct": pct(sec),
                     "week_reset": self._fmt_reset_ts(sec.get("resets_at")),
                     "plan": rl.get("plan_type", ""),
+                    "reached": rl.get("rate_limit_reached_type") or "",
+                    "live": False,
+                    "as_of": as_of,
                 }
                 self._codex_usage_ts = time.monotonic()
                 return self._codex_usage
@@ -504,11 +651,16 @@ class ClaudeMonitor:
     def get_usage_limits(self) -> dict:
         """
         Fetch rate-limit usage via the Claude Code OAuth token in .credentials.json.
-        Returns the cached value on failure. Cached 60 s on success, 300 s on failure.
-        If the token has expired (401), re-login to Claude Code to refresh it — the
-        bridge reads the token fresh each call, so a new one is picked up automatically.
+        Returns the last good value on failure. Polled every 5 min on success. On a
+        429 it waits as long as the server's Retry-After says (min 5 min): retrying
+        every 5 min while the server asked for ~26 kept the lockout going for hours.
+        A 401 means the token expired; the ClaudeTokenRefresh task renews it and the
+        token is re-read on every call, so it recovers on its own.
         """
-        if time.monotonic() - self._usage_ts < 180.0:
+        self._apply_statusline_usage()
+        if time.monotonic() - self._usage_ts < self._USAGE_POLL_S:
+            return self._usage
+        if time.time() < self._usage_retry_at:      # still inside a server-requested backoff
             return self._usage
 
         creds_file = Path.home() / ".claude" / ".credentials.json"
@@ -534,26 +686,128 @@ class ClaudeMonitor:
             if parsed:
                 self._usage    = parsed
                 self._usage_ts = time.monotonic()
+                if self._usage_429_streak:
+                    self._usage_429_streak = 0
+                    self._write_shared(usage_429_streak=0)
                 self._write_usage_cache(parsed)   # share with the desktop widget
                 print(f"[Monitor] Usage: session {parsed['session_pct']}%  "
                       f"weekly {parsed['weekly_all_pct']}%  "
                       f"scoped {parsed['weekly_scoped_pct']}%")
                 return self._usage
+        except urllib.error.HTTPError as e:
+            wait = 300.0
+            if e.code == 429:
+                # repeated 429s double the wait (cap 6 h); never shorter than Retry-After
+                self._usage_429_streak += 1
+                wait = min(self._USAGE_BACKOFF_MAX, 300.0 * 2 ** self._usage_429_streak)
+                ra = e.headers.get("retry-after")
+                if ra and ra.strip().isdigit():
+                    wait = max(wait, float(ra) + 30.0)
+            hint = " (token expired - refresh task will renew it)" if e.code == 401 else ""
+            print(f"[Monitor] Usage fetch failed: HTTP {e.code}{hint}; retry in {int(wait)}s")
+            self._set_usage_backoff(wait)
+            return self._usage
         except Exception as e:
-            print(f"[Monitor] Usage fetch failed (token expired? re-login to Claude): {e}")
+            print(f"[Monitor] Usage fetch failed: {e}")
 
-        self._usage_ts = time.monotonic() - 180.0 + 300.0   # back off 5 min
+        self._set_usage_backoff(300.0)
         return self._usage
 
-    def _write_usage_cache(self, parsed: dict) -> None:
-        """Persist the latest Claude usage so other local readers (the desktop
-        widget) can display it WITHOUT making their own API calls — a second poller
-        was tripping the endpoint's rate limit (429)."""
+    def _apply_statusline_usage(self) -> None:
+        """Merge the live 5h / weekly numbers that Claude Code passes to its status
+        line (captured by statusline_tap.py) into the usage dict. They come from
+        Claude Code's normal API responses, so they work even while the usage
+        endpoint 429s. The scoped (Fable) bar isn't in that payload, so it keeps the
+        last endpoint value. Checked at most every 10 s."""
+        now = time.time()
+        if now - self._sl_checked < 10:
+            return
+        self._sl_checked = now
         try:
-            p = Path(__file__).resolve().parent / "usage_state.json"
-            p.write_text(json.dumps({"usage": parsed, "ts": time.time()}))
+            d = json.loads(self._SHARED.read_text())
+        except Exception:
+            return
+        sl, sl_ts = d.get("sl_usage") or {}, float(d.get("sl_ts") or 0)
+        if not sl or sl_ts <= self._sl_applied_ts or now - sl_ts > 1800:
+            return
+        # Start from the last saved snapshot too, so bars the status line doesn't
+        # carry (Fable / per-model weekly) survive even if memory was never seeded.
+        u = {**(d.get("usage") or {}), **self._usage}
+        for key, pct_k, at_k, min_k, str_k in (
+                ("five_hour", "session_pct", "session_reset_at", "session_reset_min", None),
+                ("seven_day", "weekly_all_pct", "weekly_reset_at", None, "weekly_reset_str")):
+            w = sl.get(key) or {}
+            if w.get("used_percentage") is None:
+                continue
+            u[pct_k] = int(round(float(w["used_percentage"])))
+            if w.get("resets_at"):
+                u[at_k] = float(w["resets_at"])
+                if min_k:
+                    u[min_k] = self._mins_until_ts(w["resets_at"])
+                if str_k:
+                    u[str_k] = self._fmt_reset_ts(w["resets_at"])
+        at = float(u.get("weekly_scoped_reset_at") or 0)
+        if at and now > at:
+            u["weekly_scoped_pct"] = 0
+        self._usage, self._sl_applied_ts = u, sl_ts
+        self._write_shared(usage=u, ts=sl_ts, usage_src="statusline")
+        print(f"[Monitor] Usage (status line): session {u.get('session_pct')}%  "
+              f"weekly {u.get('weekly_all_pct')}%")
+
+    def _set_usage_backoff(self, wait: float) -> None:
+        """Persist the retry time so a bridge restart doesn't fire a request inside
+        the server's penalty window (which can extend the lockout)."""
+        self._usage_retry_at = time.time() + wait
+        self._usage_ts = time.monotonic()
+        self._write_shared(usage_retry_at=self._usage_retry_at,
+                           usage_429_streak=self._usage_429_streak)
+
+    def _load_shared_usage(self) -> None:
+        """Seed the last good Claude usage (<12 h old, windows that have since reset
+        zeroed) and any pending backoff from usage_state.json, so the watch keeps its
+        bars across a bridge restart instead of dropping to 'waiting for data'."""
+        try:
+            d = json.loads(self._SHARED.read_text())
+        except Exception:
+            return
+        self._usage_retry_at = float(d.get("usage_retry_at") or 0)
+        self._usage_429_streak = int(d.get("usage_429_streak") or 0)
+        u, ts = dict(d.get("usage") or {}), float(d.get("ts") or 0)
+        if not u or time.time() - ts > 12 * 3600:
+            return
+        if not u.get("session_reset_at") and u.get("session_reset_min"):
+            u["session_reset_at"] = ts + 60 * float(u["session_reset_min"])
+        for pct_key, at_key in (("session_pct", "session_reset_at"),
+                                ("weekly_all_pct", "weekly_reset_at"),
+                                ("weekly_scoped_pct", "weekly_scoped_reset_at")):
+            at = float(u.get(at_key) or 0)
+            if at and time.time() > at:
+                u[pct_key] = 0
+        self._usage = u
+
+    _USAGE_POLL_S = 900.0     # Claude usage poll interval (it changes slowly; stay under daily caps)
+    _USAGE_BACKOFF_MAX = 6 * 3600.0
+
+    _SHARED = Path(__file__).resolve().parent / "usage_state.json"
+
+    def _write_shared(self, **fields) -> None:
+        """Merge fields into usage_state.json (atomic replace). Other local readers
+        (the desktop widget) display these WITHOUT making their own API calls — a
+        second poller was tripping the Claude endpoint's rate limit (429)."""
+        try:
+            try:
+                cur = json.loads(self._SHARED.read_text())
+            except Exception:
+                cur = {}
+            cur.update(fields)
+            tmp = self._SHARED.with_suffix(".tmp")
+            tmp.write_text(json.dumps(cur))
+            os.replace(tmp, self._SHARED)
         except Exception:
             pass
+
+    def _write_usage_cache(self, parsed: dict) -> None:
+        self._write_shared(usage=parsed, ts=time.time())
 
     def _parse_usage(self, data: dict) -> dict:
         """
@@ -573,11 +827,12 @@ class ClaudeMonitor:
         # "weekly_scoped" (seven_day_sonnet is deprecated/None). Its scope names the
         # model — currently "Fable". Surface it dynamically so the label follows the
         # plan's scoped model.
-        scoped_pct, scoped_reset, scoped_label = 0, "", ""
+        scoped_pct, scoped_reset, scoped_label, scoped_at = 0, "", "", 0.0
         for lim in (data.get("limits") or []):
             if lim.get("kind") == "weekly_scoped":
                 scoped_pct   = int(round(lim.get("percent", 0)))
                 scoped_reset = self._fmt_reset(lim.get("resets_at", ""))
+                scoped_at    = self._iso_epoch(lim.get("resets_at", ""))
                 model        = (lim.get("scope") or {}).get("model") or {}
                 scoped_label = model.get("display_name") or "Scoped"
                 break
@@ -591,7 +846,18 @@ class ClaudeMonitor:
             "weekly_scoped_pct":   scoped_pct,
             "weekly_scoped_reset": scoped_reset,
             "weekly_scoped_label": scoped_label,
+            "session_reset_at":    self._iso_epoch(five.get("resets_at", "")),
+            "weekly_reset_at":     self._iso_epoch(week.get("resets_at", "")),
+            "weekly_scoped_reset_at": scoped_at,
         }
+
+    @staticmethod
+    def _iso_epoch(iso: str) -> float:
+        """Epoch seconds for an ISO8601 timestamp (0.0 if missing/unparseable)."""
+        try:
+            return datetime.datetime.fromisoformat(iso).timestamp() if iso else 0.0
+        except ValueError:
+            return 0.0
 
     @staticmethod
     def _mins_until(iso: str) -> int:
@@ -646,6 +912,10 @@ class ClaudeMonitor:
         # glob and the stat (Cowork rotates/deletes its session logs concurrently).
         best, best_mt = None, -1.0
         for f in files:
+            # The background token refresh (refresh_token.py) runs `claude -p` from its
+            # own folder; those one-line sessions aren't user work — no spinner/push.
+            if REFRESH_SLUG in f.parent.name:
+                continue
             try:
                 mt = f.stat().st_mtime
             except OSError:

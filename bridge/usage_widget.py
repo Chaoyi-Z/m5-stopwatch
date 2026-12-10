@@ -72,17 +72,53 @@ mon = ClaudeMonitor()
 USAGE_STATE = Path(__file__).resolve().parent / "usage_state.json"
 
 
+CLAUDE_FRESH_S = 1200       # bridge polls every 15 min; older than this = "as of"
+CLAUDE_KEEP_S = 7 * 86400   # hard cap; normally kept until the weekly window resets
+
+
 def _read_claude_usage():
-    """Claude usage is read from the bridge's shared file — the bridge is the ONLY
-    process that calls the rate-limited Anthropic API (a 2nd poller here tripped its
-    429 limit). Returns {} if the file is missing or stale (>30 min)."""
+    """Claude usage from the bridge's shared file — the bridge is the ONLY process
+    that calls the rate-limited Anthropic API. If the bridge is backing off (429),
+    keep the last-known numbers (usage only rises until a reset) but mark them with
+    _as_of/_stale, and zero any window whose reset time has passed since then."""
     try:
         d = json.loads(USAGE_STATE.read_text())
-        if time.time() - float(d.get("ts", 0)) < 1800:
-            return d.get("usage") or {}
+        ts = float(d.get("ts", 0))
+        age = time.time() - ts
+        u = dict(d.get("usage") or {})
+        expired = {"_auth_expired": True} if d.get("claude_auth_expired") else {}
+        # A last-known weekly % stays meaningful (a lower bound) until the weekly
+        # window resets, so keep the snapshot until then rather than a fixed 12 h.
+        weekly_at = float(u.get("weekly_reset_at") or 0)
+        if not u or age > CLAUDE_KEEP_S or (weekly_at and time.time() > weekly_at and age > 12 * 3600):
+            return expired
+        now = time.time()
+        if not u.get("session_reset_at") and u.get("session_reset_min"):
+            u["session_reset_at"] = ts + 60 * float(u["session_reset_min"])   # older snapshots
+        for pct_key, at_key in (("session_pct", "session_reset_at"),
+                                ("weekly_all_pct", "weekly_reset_at"),
+                                ("weekly_scoped_pct", "weekly_scoped_reset_at")):
+            at = float(u.get(at_key) or 0)
+            if at and now > at:
+                u[pct_key] = 0
+        u["_as_of"], u["_stale"] = ts, age > CLAUDE_FRESH_S
+        u.update(expired)
+        return u
     except Exception:
         pass
     return {}
+
+
+def _read_gpt_usage():
+    """Live ChatGPT limits the bridge wrote to the shared file, or None if missing /
+    older than 15 min (bridge off) — then the widget does its own non-blocking read."""
+    try:
+        d = json.loads(USAGE_STATE.read_text())
+        if time.time() - float(d.get("gpt_ts", 0)) < 900:
+            return d.get("gpt") or None
+    except Exception:
+        pass
+    return None
 
 
 # Shared state written by the poller thread, read by the UI.
@@ -106,10 +142,12 @@ def _poller():
             cs = mon.get_status()
             gs = mon.get_codex_status()
             # Claude usage: cheap file read every cycle (bridge is the sole API caller).
+            g = _read_gpt_usage()
             upd = {"cstatus": cs, "gstatus": gs, "err": "",
-                   "claude": _read_claude_usage()}
+                   "claude": _read_claude_usage(),
+                   # bridge's live snapshot; else our own (non-blocking, cached) read
+                   "gpt": g if g is not None else (mon.get_codex_usage() or {})}
             if time.monotonic() - last_usage > 30.0:
-                upd["gpt"] = mon.get_codex_usage() or {}   # local files, no API
                 try:
                     upd["model"] = mon.get_model() or ""
                 except Exception:
@@ -280,7 +318,8 @@ class Widget:
             col = "#6B5A1E"
         self.cv.create_oval(x - 5, y - 5, x + 5, y + 5, fill=col, outline="")
 
-    def _provider(self, top, name, name_col, status, right_txt, bars, reset, have):
+    def _provider(self, top, name, name_col, status, right_txt, bars, reset, have,
+                  right_col=FAINT):
         """bars = list of (label, pct, color). Returns the y below this block."""
         self._dot(26, top + 8, status)
         self.cv.create_text(40, top + 8, text=name, fill=name_col,
@@ -290,7 +329,7 @@ class Widget:
                                 fill=FAINT, font=("Segoe UI", 9), anchor="e")
             return top + 28
         if right_txt:
-            self.cv.create_text(W - 16, top + 8, text=right_txt, fill=FAINT,
+            self.cv.create_text(W - 16, top + 8, text=right_txt, fill=right_col,
                                 font=("Segoe UI", 9), anchor="e")
         y = top + 22
         for label, pct, col in bars:
@@ -325,8 +364,16 @@ class Widget:
         scoped_label = c.get("weekly_scoped_label")
         if scoped_label:
             claude_bars.append((scoped_label, c.get("weekly_scoped_pct", 0), CLAUDE_FABLE))
-        y = self._provider(40, "Claude", CLAUDE_NAME, s["cstatus"], model,
-                           claude_bars, c.get("weekly_reset_str", ""), bool(c))
+        c_txt, c_col = model, FAINT
+        if c.get("_auth_expired") and (c.get("_stale") or "_as_of" not in c):
+            # CLI login expired: numbers can't refresh until `claude /login`
+            c_txt, c_col = "login expired - run claude /login", NEAR_LIMIT
+        elif c.get("_stale"):
+            fmt = "%a %H:%M" if time.time() - c["_as_of"] > 12 * 3600 else "%H:%M"
+            c_txt = "as of " + time.strftime(fmt, time.localtime(c["_as_of"]))
+        y = self._provider(40, "Claude", CLAUDE_NAME, s["cstatus"], c_txt,
+                           claude_bars, c.get("weekly_reset_str", ""), "_as_of" in c,
+                           right_col=c_col)
 
         self.cv.create_line(14, y + 6, W - 14, y + 6, fill="#24243A")
 
@@ -335,9 +382,18 @@ class Widget:
             ("5h",   g.get("sess_pct", 0), GPT_5H),
             ("Week", g.get("week_pct", 0), GPT_WEEK),
         ]
-        plan = (g.get("plan", "") or "").title()
-        self._provider(y + 16, "ChatGPT", GPT_NAME, s["gstatus"], plan,
-                       gpt_bars, g.get("week_reset", ""), bool(g))
+        plan = (g.get("plan", "") or "").replace("_", " ").title()
+        g_col = FAINT
+        if g.get("reached"):
+            g_txt, g_col = "limit reached", NEAR_LIMIT
+        elif g and not g.get("live", True):
+            # log-file fallback: only accurate as of the last local Codex turn
+            t = time.strftime("%H:%M", time.localtime(g.get("as_of") or 0))
+            g_txt = f"{plan} · as of {t}"
+        else:
+            g_txt = plan
+        self._provider(y + 16, "ChatGPT", GPT_NAME, s["gstatus"], g_txt,
+                       gpt_bars, g.get("week_reset", ""), bool(g), right_col=g_col)
 
         # footer
         if s["updated"]:
