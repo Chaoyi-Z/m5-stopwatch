@@ -45,6 +45,21 @@ to "OBS Virtual Camera", which Camera / Teams / Zoom can select.
   webcam error only turns the webcam off. The choice is remembered (`state.json`).
 - Cost while on: ~390 Mbit/s on the camera link and ~0.8 CPU core. Turn it off when not on a call.
 
+## Auto-framing (webcam)
+
+With the webcam on, the picture is a smooth digital pan/zoom that keeps faces within
+1.2 m framed head-and-shoulders (up to 2x zoom; zooms back out when nobody's there).
+The camera sends 2560x1440 MJPEG and the PC crops it to 1280x720 (~1/3 of one CPU
+core; less network than the plain 720p stream). Tray > Auto-framing switches back to
+the full, uncropped view. Cropping can't change the camera's angle: if you see a lot of
+ceiling, tilt the camera down or raise it to eye level.
+
+## Media pause when you leave
+
+When it locks the PC, it also pauses anything that is playing (Spotify, browser video)
+using Windows' media-session API (`pause_media.ps1`). It only pauses what is actually
+playing, so it never starts music, and it never touches Zoom. Setting: `pause_media`.
+
 ## Sit timer
 
 After 50 minutes at the desk you get a Windows notification and the StopWatch buzzes
@@ -69,6 +84,25 @@ Each gesture fires once; lower your hand before the next. Only active while you'
 the desk (not paused or away). Tray > Hand gestures turns it off, which also stops the
 depth stream. Setting: `gesture_near_m`.
 
+## Expression log
+
+Each frame where it recognises you, OpenCV Zoo's facial-expression model
+(`models/facial_expression_recognition_mobilefacenet_2022july.onnx`, 4.8 MB, Apache-2.0,
+from github.com/opencv/opencv_zoo) scores angry / disgust / fearful / happy / neutral /
+sad / surprised. Each minute's average goes to `presence/mood/<date>.csv`. The tray shows
+today's mix, and Tray > Expression chart (today) draws the timeline. It reads your
+facial *expression*, not your feelings, and at a desk it will mostly say "neutral".
+Tray > Expression log turns it off.
+
+## Open-mouth reminder
+
+Calibrate once: Tray > Calibrate mouth... (about 20 s; a voice tells you: "close your
+mouth" (8 s), "now open your mouth" (8 s), "done"). That trains a
+small classifier on your own mouth (`face_db/mouth.npz`, no download). Afterwards, if
+your mouth is open for at least 80% of 30 s, you get a notification and a StopWatch
+buzz, at most every 10 minutes. Talking doesn't trigger it. Settings: `mouth_open_s`,
+`mouth_remind_gap_min`.
+
 ## Visitor log
 
 While you're away (locked, or no face and no input for 30 s), an unknown face within
@@ -83,6 +117,7 @@ than 30 days are deleted. Settings: `visitor_max_m`, `visitor_max_score`,
 
 Frames are processed in memory. Enrollment stores only 128-number face signatures in
 `presence/face_db/me.npy`. The only images saved are visitor-log photos in
-`presence/visitors/` (turn the log off in the tray to stop them). Both stay on this PC
-and are gitignored. Delete `face_db/` to forget your face. The visitor log photographs
+`presence/visitors/` (turn the log off in the tray to stop them). Expression scores per
+minute go to `presence/mood/`, and your mouth model to `face_db/mouth.npz`. All of it
+stays on this PC and is gitignored. Delete `face_db/` to forget your face. The visitor log photographs
 other people; check that's acceptable where your desk is.

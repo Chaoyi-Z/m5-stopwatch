@@ -31,6 +31,8 @@ DEFAULTS = {
     "lock": True,              # lock Windows when you leave
     "displays_off": True,      # turn the displays off when you leave
     "wake_displays": True,     # turn them back on when it sees you
+    "pause_media": True,       # pause Spotify/videos when you leave (never touches Zoom)
+    "framing_max_m": 1.2,      # auto-framing keeps faces this close in the picture
     # sit timer
     "sit_remind_min": 50,      # remind you to stand up after this long at the desk
     "sit_repeat_min": 10,      # ...and again every this many minutes after that
@@ -42,6 +44,9 @@ DEFAULTS = {
     "visitor_max_m": 1.0,      # an unknown face this close counts as "at your desk"
     "visitor_max_score": 0.25, # ...and clearly not you (well below match_threshold)
     "visitor_keep_days": 30,   # delete visitor photos older than this
+    # expression log + open-mouth reminder
+    "mouth_open_s": 30,        # mouth open for most of this long -> reminder
+    "mouth_remind_gap_min": 10,  # at most one reminder per this many minutes
 }
 
 
@@ -105,13 +110,16 @@ WEBCAM_W, WEBCAM_H, WEBCAM_FPS = 1280, 720, 30
 DEPTH_FPS = 15
 
 
-def oak_frames(fps: float, stall_s: float = 5.0, webcam_sink=None, depth_sink=None):
+def oak_frames(fps: float, stall_s: float = 5.0, webcam_sink=None, depth_sink=None,
+               webcam_mjpeg: bool = False):
     """Yield (bgr_frame, fx) from the OAK-D colour camera for face detection. Raises
     RuntimeError if the stream stalls, so callers can reconnect.
 
     Optional side streams, each read on its own thread so the face stream never waits
     on them (errors in a sink stay in that thread):
-      webcam_sink(dai.ImgFrame)  - 720p30 NV12 colour, for the virtual webcam
+      webcam_sink(dai.ImgFrame)  - 720p30 NV12 colour, for the virtual webcam; with
+                                   webcam_mjpeg, 1440p30 MJPEG (EncodedFrame) instead,
+                                   for auto-framing on the PC
       depth_sink(np.ndarray)     - 15 fps depth in mm (uint16), for hand gestures"""
     import threading
     import depthai as dai
@@ -121,7 +129,15 @@ def oak_frames(fps: float, stall_s: float = 5.0, webcam_sink=None, depth_sink=No
         q = cam.requestOutput((W, H), dai.ImgFrame.Type.BGR888i, fps=fps) \
                .createOutputQueue(maxSize=2, blocking=False)
         side = []                            # (queue, handler)
-        if webcam_sink is not None:
+        if webcam_sink is not None and webcam_mjpeg:
+            from framing import SRC_H, SRC_W
+            src = cam.requestOutput((SRC_W, SRC_H), dai.ImgFrame.Type.NV12, fps=WEBCAM_FPS)
+            enc = p.create(dai.node.VideoEncoder).build(
+                src, frameRate=WEBCAM_FPS, profile=dai.VideoEncoderProperties.Profile.MJPEG,
+                quality=85)
+            wq = enc.out.createOutputQueue(maxSize=2, blocking=False)
+            side.append((wq, webcam_sink))
+        elif webcam_sink is not None:
             wq = cam.requestOutput((WEBCAM_W, WEBCAM_H), dai.ImgFrame.Type.NV12, fps=WEBCAM_FPS) \
                     .createOutputQueue(maxSize=2, blocking=False)
             side.append((wq, webcam_sink))
@@ -131,6 +147,9 @@ def oak_frames(fps: float, stall_s: float = 5.0, webcam_sink=None, depth_sink=No
             st.setExtendedDisparity(True)    # sees down to ~15 cm (a hand near the camera)
             st.setSubpixel(False)
             st.setLeftRightCheck(True)
+            # The median filter's memory, on top of a 1440p webcam stream, can exhaust the
+            # camera and crash it; hand detection doesn't need it.
+            st.initialConfig.setMedianFilter(dai.StereoDepthConfig.MedianFilter.MEDIAN_OFF)
             dq = st.depth.createOutputQueue(maxSize=2, blocking=False)
             side.append((dq, lambda f: depth_sink(f.getFrame())))
         try:

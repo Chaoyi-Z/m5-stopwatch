@@ -37,3 +37,4 @@ presence/config.json
 presence/*.log
 presence/state.json
 presence/visitors/
+presence/mood/

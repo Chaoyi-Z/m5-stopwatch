@@ -12,6 +12,11 @@ leave, wake the displays when it sees *your* face again.
     (Windows notification + StopWatch buzz). Tray shows time seated / at desk today.
   * Hand gestures (depth camera -> media keys, e.g. Spotify): hold your hand still
     towards the camera = play/pause, swipe to your right/left = next/previous.
+  * Auto-framing (virtual webcam): digital pan/zoom keeps you framed head-and-shoulders.
+  * When you leave: also pauses whatever media is playing (never touches Zoom).
+  * Expression log: your facial expression each minute -> mood/<date>.csv + chart.
+  * Open-mouth reminder: after calibrating your mouth (tray), reminds you when your
+    mouth stays open for ~30 s.
   * Visitor log: while you're away, an unknown face close to the desk is photographed
     to visitors/<date>/; you're told when you come back. Photos deleted after 30 days.
 
@@ -24,6 +29,7 @@ import ctypes.wintypes as wt
 import json
 import os
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -31,6 +37,9 @@ from collections import deque
 
 from common import (HERE, LOG, STATE, VISITORS, WEBCAM_FPS, WEBCAM_H, WEBCAM_W, FaceEngine,
                     face_distance_m, load_config, load_embeddings, match_score, oak_frames)
+from expressions import (MOOD, ExpressionModel, MoodLog, MouthModel, MouthWatch, align,
+                         chart)
+from framing import Framer
 from gestures import HandGestures
 
 WATCH_NOTIFY = HERE.parent / "bridge" / "notify.json"    # the bridge buzzes the StopWatch
@@ -203,6 +212,35 @@ class VisitorLog:
         return r
 
 
+def say(text: str):
+    """Speak a short instruction (Windows' built-in voice), without blocking."""
+    def run():
+        try:
+            import pythoncom
+            import win32com.client
+            pythoncom.CoInitialize()
+            win32com.client.Dispatch("SAPI.SpVoice").Speak(text)
+        except Exception as e:
+            log(f"speech failed: {e}")
+    threading.Thread(target=run, daemon=True).start()
+
+
+PAUSE_MEDIA_PS1 = HERE / "pause_media.ps1"
+
+
+def pause_media():
+    """Pause whatever is playing (Spotify, browser video...) - never Zoom, and never
+    starts anything. Uses Windows' media-session API via pause_media.ps1."""
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                            "-File", str(PAUSE_MEDIA_PS1)], capture_output=True, text=True,
+                           timeout=20, creationflags=subprocess.CREATE_NO_WINDOW)
+        out = " | ".join(l for l in r.stdout.splitlines() if l.strip()) or "nothing playing"
+        log(f"media: {out}" + (f" (error: {r.stderr.strip()[:200]})" if r.returncode else ""))
+    except Exception as e:
+        log(f"media: pause failed ({e})")
+
+
 # ── Virtual webcam ──────────────────────────────────────────────────────────────
 
 class VirtualWebcam:
@@ -237,6 +275,23 @@ class VirtualWebcam:
                 if self.nv12:            # cam opened as NV12 but got an odd frame
                     return
                 self.cam.send(bgr)
+        except Exception as e:
+            self.failed = True
+            log(f"webcam: disabled after error ({e}); presence unaffected")
+            self.close()
+
+    def send_nv12(self, nv12):
+        """nv12: (720*3/2, 1280) uint8 array (auto-framing output)."""
+        if self.failed:
+            return
+        try:
+            if self.cam is None:
+                import pyvirtualcam
+                self.cam = pyvirtualcam.Camera(WEBCAM_W, WEBCAM_H, WEBCAM_FPS,
+                                               fmt=pyvirtualcam.PixelFormat.NV12)
+                self.nv12 = True
+                log(f"webcam: streaming to {self.cam.device} (auto-framing)")
+            self.cam.send(nv12)
         except Exception as e:
             self.failed = True
             log(f"webcam: disabled after error ({e}); presence unaffected")
@@ -283,6 +338,8 @@ class Presence:
         self.webcam = VirtualWebcam()
         st = load_state()
         self.webcam_on = bool(st.get("webcam", False))
+        self.framing_on = bool(st.get("framing", True))
+        self.framer = Framer()
         self.rebuild = False             # camera pipeline must be rebuilt (webcam toggled)
         self.notify = lambda title, msg: None     # set by the tray
         self.last_active = time.time()
@@ -302,9 +359,32 @@ class Presence:
                                   on_note=lambda m: log(f"gesture: {m}"))
         self.hands.enabled = lambda: self.gestures_on and self.state == "present"
         self._face_seen = 0.0
+        # expression log + open-mouth reminder
+        self.mood_on = bool(st.get("mood", True))
+        self.mouth_on = bool(st.get("mouth", True))
+        self.mood = MoodLog()
+        self.mouth = MouthModel()
+        self.mouth_watch = MouthWatch(cfg["mouth_open_s"], cfg["mouth_remind_gap_min"])
+        self.calib = None                # mouth calibration in progress
         # visitor log
         self.visitors_on = bool(st.get("visitors", True))
         self.visitors = VisitorLog(cfg)
+
+    def toggle_framing(self):
+        self.framing_on = not self.framing_on
+        save_state(framing=self.framing_on)
+        log(f"auto-framing {'on' if self.framing_on else 'off'}")
+        self.webcam.close()              # reopened with the new stream
+        self.rebuild = True
+        self.on_change()
+
+    def _framed_frame(self, f):
+        """Auto-framing webcam sink: MJPEG frame -> crop around faces -> NV12 out."""
+        import cv2
+        import numpy as np
+        bgr = cv2.imdecode(np.frombuffer(f.getData(), np.uint8), cv2.IMREAD_COLOR)
+        if bgr is not None:
+            self.webcam.send_nv12(self.framer.render(bgr))
 
     def toggle_gestures(self):
         self.gestures_on = not self.gestures_on
@@ -312,6 +392,91 @@ class Presence:
         log(f"hand gestures {'on' if self.gestures_on else 'off'}")
         self.rebuild = True              # depth stream only runs while gestures are on
         self.on_change()
+
+    def toggle_mood(self):
+        self.mood_on = not self.mood_on
+        save_state(mood=self.mood_on)
+        log(f"expression log {'on' if self.mood_on else 'off'}")
+        self.on_change()
+
+    def toggle_mouth(self):
+        self.mouth_on = not self.mouth_on
+        save_state(mouth=self.mouth_on)
+        log(f"open-mouth reminder {'on' if self.mouth_on else 'off'}")
+        self.on_change()
+
+    # Mouth calibration, guided by voice: close / open / close / open, ~5 s each.
+    # Alternating keeps the model from learning "early vs late" (head pose, light)
+    # instead of your mouth. Samples start ~1.5 s after each instruction.
+    CAL = [("say_closed1", 3.0), ("closed1", 4.5), ("say_open1", 1.5), ("open1", 4.5),
+           ("say_closed2", 1.5), ("closed2", 4.5), ("say_open2", 1.5), ("open2", 4.5)]
+    SAY = {"say_closed1": "Mouth calibration. Close your mouth.",
+           "say_open1": "Open your mouth.",
+           "say_closed2": "Close.",
+           "say_open2": "Open.",
+           None: "Done."}
+
+    def start_calibration(self):
+        if self.calib or self.state != "present":
+            self.notify("Mouth calibration", "Can't start now - sit at the desk first.")
+            return
+        self.calib = {"start": time.time(), "phase": None, "closed": [], "open": []}
+        log("mouth calibration: started")
+        self.notify("Mouth calibration (20 s)",
+                    "Face the screen and follow the voice: close your mouth, then open it.")
+
+    def _calibrate(self, now, crop):
+        c = self.calib
+        t = now - c["start"]
+        phase, end = None, 0
+        for name, dur in self.CAL:
+            end += dur
+            if t < end:
+                phase = name
+                break
+        if phase != c["phase"]:
+            c["phase"] = phase
+            if phase in self.SAY:
+                say(self.SAY[phase])
+        if phase and phase[:-1] in ("closed", "open") and crop is not None:
+            c[phase[:-1]].append(crop)
+        if phase is None:
+            self.calib = None
+            threading.Thread(target=self._train_mouth, args=(c["closed"], c["open"]),
+                             daemon=True).start()
+
+    def _train_mouth(self, closed, opened):
+        try:
+            ok, msg = MouthModel.train(closed, opened)
+        except Exception as e:
+            ok, msg = False, f"error: {e}"
+        log(f"mouth calibration: {'done' if ok else 'failed'} - {msg}")
+        if ok:
+            self.mouth = MouthModel()
+            self.notify("Mouth calibration done", f"Open-mouth reminder is ready ({msg}).")
+        else:
+            self.notify("Mouth calibration didn't work",
+                        f"{msg}. Try again: keep facing the screen, clearly closed vs open.")
+        self.on_change()
+
+    def _face_analysis(self, now, img, me_face):
+        """Expression log, mouth calibration / reminder, for your recognised face."""
+        crop = align(img, me_face) if me_face is not None else None
+        if self.calib:
+            self._calibrate(now, crop)
+            return
+        if crop is None:
+            self.mouth_watch.feed(now, None)
+            return
+        if self.mood_on:
+            self.mood.add(now, self.fer.probs(crop))
+        if self.mouth_on and self.mouth.ready and self.state == "present":
+            p = self.mouth.p_open(crop)
+            if self.mouth_watch.feed(now, p):
+                log("mouth: open for a while -> reminder")
+                self.notify("Mouth open", "Your mouth has been open for a while - "
+                            "close it and breathe through your nose.")
+                watch_notify("Close your mouth")
 
     def toggle_visitors(self):
         self.visitors_on = not self.visitors_on
@@ -335,7 +500,7 @@ class Presence:
             save_state(desk_day=self.desk_day, desk_s=round(self.desk_s))
         if now - last_active < self.cfg["sit_break_s"]:
             if self.seated_since is None:
-                self.seated_since = now
+                self.seated_since = last_active
                 self.next_remind = now + self.cfg["sit_remind_min"] * 60
             elif now >= self.next_remind:
                 mins = (now - self.seated_since) / 60
@@ -346,7 +511,7 @@ class Presence:
                 if self.cfg["sit_notify_watch"]:
                     watch_notify(f"Stand up! Seated {mins:.0f} min")
         elif self.seated_since is not None:
-            log(f"sit: break - had been seated {fmt_min(last_active - self.seated_since)}")
+            log(f"sit: break - had been seated {fmt_min(max(0.0, last_active - self.seated_since))}")
             self.seated_since = None
         m = int(now // 60)
         if m != self._minute:            # keep the tray tooltip's minutes fresh
@@ -390,6 +555,8 @@ class Presence:
             log(f"[dry run] would: {what}")
             return
         if what == "leave":
+            if self.cfg["pause_media"]:
+                threading.Thread(target=pause_media, daemon=True).start()
             if self.cfg["lock"]:
                 lock_windows()
             if self.cfg["displays_off"]:
@@ -457,6 +624,7 @@ class Presence:
 
     def run(self):
         eng = FaceEngine()
+        self.fer = ExpressionModel()
         db = load_embeddings()
         if db is None:
             log("no face enrolled - run enroll.py first")
@@ -468,11 +636,14 @@ class Presence:
         backoff = 2
         while not self.stop.is_set():
             self.rebuild = False
-            sink = self.webcam.send if self.webcam_on else None
-            if sink is None:
+            sink = None
+            if self.webcam_on:
+                sink = self._framed_frame if self.framing_on else self.webcam.send
+            else:
                 self.webcam.close()          # apps see the "camera off" placeholder
             depth = self.hands.feed if self.gestures_on else None
-            gen = oak_frames(self.cfg["fps"], webcam_sink=sink, depth_sink=depth)
+            gen = oak_frames(self.cfg["fps"], webcam_sink=sink, depth_sink=depth,
+                             webcam_mjpeg=self.webcam_on and self.framing_on)
             try:
                 for img, fx in gen:
                     if self.stop.is_set():
@@ -494,6 +665,15 @@ class Presence:
                     elif now - self._face_seen > 3:
                         self.hands.face_m = None
                     self.step(recognised, now, len(faces))
+                    try:
+                        self._face_analysis(now, img, me[0][0] if me else None)
+                    except Exception as e:
+                        log(f"face analysis error: {e}")
+                    if self.webcam_on and self.framing_on:
+                        ih, iw = img.shape[:2]
+                        self.framer.update([(f[0] / iw, f[1] / ih, f[2] / iw, f[3] / ih)
+                                            for f, d, _ in scored
+                                            if d <= self.cfg["framing_max_m"]], now)
                     strangers = [x for x in scored if x[1] <= self.cfg["visitor_max_m"]
                                  and x[2] < self.cfg["visitor_max_score"]]
                     self.visitors.observe(now, img, strangers, recognised, self.watching(now))
@@ -530,6 +710,9 @@ def tray_image(state: str):
 def main():
     if not single_instance():
         sys.exit("already running")
+    import cv2
+    # Many small images: OpenCV's thread pool costs more than it saves here.
+    cv2.setNumThreads(int(os.environ.get("PRESENCE_CV_THREADS", "1")))
     cfg = load_config()
     dry = "--dry-run" in sys.argv
     if "--lock-after" in sys.argv:
@@ -557,6 +740,14 @@ def main():
             log(f"notify failed: {e}")
     pres.notify = notify
 
+    def show_chart():
+        pres.mood.flush()
+        path = chart()
+        if path:
+            os.startfile(path)
+        else:
+            notify("Expression chart", "No expression data yet today.")
+
     def open_visitors():
         VISITORS.mkdir(exist_ok=True)
         os.startfile(VISITORS)
@@ -568,13 +759,25 @@ def main():
     icon.menu = pystray.Menu(
         pystray.MenuItem(lambda _i: f"Status: {pres.state}", None, enabled=False),
         pystray.MenuItem(sit_line, None, enabled=False),
+        pystray.MenuItem(lambda _i: f"Expression today: {pres.mood.summary()}", None,
+                         enabled=False),
         pystray.MenuItem("Pause 30 min", lambda: pres.pause(1800)),
         pystray.MenuItem(lambda _i: "Resume" if pres.paused_until else "Pause",
                          lambda: pres.resume() if pres.paused_until else pres.pause()),
         pystray.MenuItem("Webcam (OBS Virtual Camera)", lambda: pres.toggle_webcam(),
                          checked=lambda _i: pres.webcam_on),
+        pystray.MenuItem("Auto-framing", lambda: pres.toggle_framing(),
+                         checked=lambda _i: pres.framing_on, enabled=lambda _i: pres.webcam_on),
         pystray.MenuItem("Hand gestures (play/pause, next, previous)",
                          lambda: pres.toggle_gestures(), checked=lambda _i: pres.gestures_on),
+        pystray.MenuItem("Expression log", lambda: pres.toggle_mood(),
+                         checked=lambda _i: pres.mood_on),
+        pystray.MenuItem("Expression chart (today)", show_chart),
+        pystray.MenuItem(lambda _i: "Open-mouth reminder" + ("" if pres.mouth.ready
+                                                             else " (calibrate first)"),
+                         lambda: pres.toggle_mouth(), checked=lambda _i: pres.mouth_on,
+                         enabled=lambda _i: pres.mouth.ready),
+        pystray.MenuItem("Calibrate mouth...", lambda: pres.start_calibration()),
         pystray.MenuItem("Visitor log", lambda: pres.toggle_visitors(),
                          checked=lambda _i: pres.visitors_on),
         pystray.MenuItem("Visitor photos", open_visitors),
