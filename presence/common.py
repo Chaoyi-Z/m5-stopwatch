@@ -32,8 +32,10 @@ DEFAULTS = {
     "displays_off": True,      # turn the displays off when you leave
     "wake_displays": True,     # turn them back on when it sees you
     "pause_media": True,       # pause Spotify/videos when you leave (never touches Zoom)
+    "pause_media_after_s": 30, # ...after this long without your face or keyboard/mouse
     "framing_max_m": 1.2,      # auto-framing keeps faces this close in the picture
     # sit timer
+    "sit_remind": True,        # stand-up reminders on/off
     "sit_remind_min": 50,      # remind you to stand up after this long at the desk
     "sit_repeat_min": 10,      # ...and again every this many minutes after that
     "sit_break_s": 120,        # gone (no face, no input) this long = a break, timer resets
@@ -47,6 +49,8 @@ DEFAULTS = {
     # expression log + open-mouth reminder
     "mouth_open_s": 30,        # mouth open for most of this long -> reminder
     "mouth_remind_gap_min": 10,  # at most one reminder per this many minutes
+    "frown_s": 60,             # frowning for 70% of this long -> reminder
+    "frown_remind_gap_min": 15,
 }
 
 

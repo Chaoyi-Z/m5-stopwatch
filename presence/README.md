@@ -19,6 +19,15 @@ back on when the OAK-D sees **your** face. It never unlocks Windows: you sign in
 4. Enroll: `python enroll.py`. Sit at the desk and move your head slightly for ~15 s.
    Add more later with `python enroll.py --add` (glasses, different lighting).
 
+## Autostart
+
+The `DeskPresence` scheduled task starts presence 20 s after you log on and checks
+every 2 minutes that it's still running (a second launch while it's running is
+ignored, so the check costs nothing). If it crashes or is killed it's back within 2
+minutes. Tray > Quit leaves a marker (`presence/.quit`) so it stays off until your next
+logon; to start it again sooner use the "Desk Presence" Start-menu shortcut (runs it
+with `--start`). To remove autostart: delete the task in Task Scheduler.
+
 ## Run
 
 ```
@@ -32,6 +41,25 @@ Log: `presence/presence.log` (state changes only).
 Settings: create `presence/config.json` to override any of
 `lock_after_s` (120), `max_distance_m` (1.5), `match_threshold` (0.40), `wake_hits` (2),
 `lock`, `displays_off`, `wake_displays` (all true).
+
+## Window
+
+Click the tray icon (or Tray > Open window) for the presence window:
+
+- **Live camera view** with a box on each face: green "you" with match score and
+  distance, blue "unknown", grey "too far". With auto-framing on, a pink box shows what
+  the webcam sends. Only drawn on screen while the window is open; nothing is saved.
+- **Status and countdown**, e.g. "locks in 1:12 unless you're seen or active".
+- **Today**: time seated (and when the stand-up reminder is due), desk time,
+  expression mix, frowning share, visitor photos, plus the expression chart.
+- **Switches** for every feature, **sliders** for lock delay, media-pause delay,
+  stand-up reminder, recognition distance and match strictness (saved to
+  `config.json`), and buttons to pause, test the screens, open the log.
+- **Teach it your face**: add face samples (glasses, other lighting), re-enroll,
+  calibrate mouth, calibrate frown. All guided by voice; presence keeps the camera, so
+  there's no need to quit it first.
+
+Closing the window just hides it; presence keeps running in the tray.
 
 ## Webcam (virtual camera)
 
@@ -56,9 +84,11 @@ ceiling, tilt the camera down or raise it to eye level.
 
 ## Media pause when you leave
 
-When it locks the PC, it also pauses anything that is playing (Spotify, browser video)
-using Windows' media-session API (`pause_media.ps1`). It only pauses what is actually
-playing, so it never starts music, and it never touches Zoom. Setting: `pause_media`.
+After 30 s without your face or keyboard/mouse (before the 2-min lock), it pauses
+anything that is playing (Spotify, browser video) using Windows' media-session API
+(`pause_media.ps1`). It only pauses what is actually playing, so it never starts music,
+and it never touches Zoom. It doesn't resume when you come back. Settings: `pause_media`,
+`pause_media_after_s`.
 
 ## Sit timer
 
@@ -102,6 +132,33 @@ small classifier on your own mouth (`face_db/mouth.npz`, no download). Afterward
 your mouth is open for at least 80% of 30 s, you get a notification and a StopWatch
 buzz, at most every 10 minutes. Talking doesn't trigger it. Settings: `mouth_open_s`,
 `mouth_remind_gap_min`.
+
+## Frown tracker
+
+The general expression model mostly calls a habitual furrowed brow "neutral", so this
+learns *your* brow instead. Calibrate once: Tray > Calibrate frown... (about 25 s; the
+voice says "relax your face", "now frown, like when you concentrate", "relax",
+"frown"). Frown the way you naturally do, not an exaggerated face. That trains a small
+classifier saved to `face_db/brow.npz`.
+
+Afterwards it records the share of each minute you frown (`mood/<date>-frown.csv`),
+the tray shows "Frowning today: N% of desk time", and the expression chart gets a
+frowning timeline, so you can watch the number drop over days. If you frown for 70%
+of a minute, you get a gentle "Relax your forehead" notification and a StopWatch buzz,
+at most every 15 minutes. Settings: `frown_s`, `frown_remind_gap_min`.
+
+## Weekly report
+
+`report.py` turns the per-minute logs into one page: frowning this week vs the week
+before, frowning day by day, **by app in front** ("you frown most in Outlook, least in
+VS Code") and by hour of day, plus desk time per day and your longest sit without a
+break. Open it from the window or Tray > Weekly report (last 7 days); the first time
+you sit down each week, last week's report is built and a notification tells you.
+
+For the by-app view, presence records once a minute the *name of the program* whose
+window is in front (e.g. "Chrome") - never window titles, web pages or content - in
+`mood/<date>-frown.csv`, together with the share of that minute you frowned and had
+your mouth open. Reports are saved as `mood/report-<date>.png`. All local, gitignored.
 
 ## Visitor log
 

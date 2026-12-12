@@ -5,6 +5,9 @@ angry / disgust / fearful / happy / neutral / sad / surprised for your face. It 
 your *expression*, not how you feel. Each minute's average goes to mood/<date>.csv
 (stays on this PC, gitignored); tray > Expression chart draws today's timeline.
 
+Frown: same idea for your brow (tray > Calibrate frown): tracks how much of the day
+you frown, and reminds you to relax your forehead when you frown for most of a minute.
+
 Mouth: a tiny classifier trained on *your* mouth (tray > Calibrate mouth: a voice
 says close / open / close / open, ~5 s each), saved to face_db/mouth.npz; the
 calibration crops are kept in face_db/mouth_samples.npz for retraining. If your mouth stays open for most of
@@ -135,20 +138,38 @@ def _hog(g: np.ndarray, cell: int = 8, bins: int = 9) -> np.ndarray:
 
 
 
-def mouth_features(crop) -> np.ndarray:
-    """Lips area of the aligned crop: edge-shape (HOG) + contrast-normalised pixels."""
-    g = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)[76:110, 30:82]
+# Areas of the 112x112 aligned face: (rows, cols)
+REGIONS = {
+    "mouth": ((76, 110), (30, 82)),      # lips
+    "brow": ((14, 60), (14, 98)),        # forehead, eyebrows and the gap between, eyelids
+}
+
+
+def region_features(crop, region: str = "mouth") -> np.ndarray:
+    """One face area: edge-shape (HOG) + contrast-normalised pixels."""
+    (r0, r1), (c0, c1) = REGIONS[region]
+    g = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)[r0:r1, c0:c1]
     hog = _hog(cv2.resize(g, (48, 32), interpolation=cv2.INTER_AREA))
     px = cv2.resize(g, (26, 17), interpolation=cv2.INTER_AREA).astype(np.float32).ravel()
     px = (px - px.mean()) / (px.std() + 1e-6)
     return np.concatenate([hog * 4.0, px * 0.25]).astype(np.float32)
 
 
-class MouthModel:
-    def __init__(self):
+def mouth_features(crop) -> np.ndarray:
+    return region_features(crop, "mouth")
+
+
+class HabitModel:
+    """A tiny personal classifier for one face area: relaxed (0) vs the habit (1),
+    e.g. mouth closed vs open, brow relaxed vs frowning. face_db/<region>.npz."""
+
+    def __init__(self, region: str = "mouth"):
+        self.region = region
+        self.file = FACE_DB / f"{region}.npz"
+        self.samples_file = FACE_DB / f"{region}_samples.npz"
         self.w = self.b = None
         try:
-            d = np.load(MOUTH_FILE)
+            d = np.load(self.file)
             self.w, self.b = d["w"], float(d["b"])
         except (FileNotFoundError, KeyError):
             pass
@@ -157,37 +178,134 @@ class MouthModel:
     def ready(self):
         return self.w is not None
 
-    def p_open(self, crop) -> float:
-        z = float(mouth_features(crop) @ self.w + self.b)
+    def p(self, crop) -> float:
+        z = float(region_features(crop, self.region) @ self.w + self.b)
         return 1 / (1 + np.exp(-z))
 
-    @staticmethod
-    def train(closed, opened, save_samples=True):
-        """closed/opened: lists of aligned crops. Saves the model only if it's good;
-        returns (ok, message). Accuracy is measured on held-out blocks of time (not
-        random frames), so it reflects new moments, not neighbouring frames."""
+    p_open = p                           # mouth wording
+
+    KEEP = 200                           # samples per class kept across calibrations
+
+    def train(self, relaxed, habit, save_samples=True, accumulate=True):
+        """Adds this calibration to earlier ones (newest KEEP per class), trains, and
+        saves the model only if it's good; returns (ok, message). Accuracy is measured
+        on held-out blocks of time (not random frames), so it reflects new moments,
+        not neighbouring frames."""
         from sklearn.linear_model import LogisticRegression
         from sklearn.model_selection import StratifiedKFold, cross_val_score
-        if save_samples:
+        relaxed, habit = list(relaxed), list(habit)
+        if accumulate and len(relaxed) >= 25 and len(habit) >= 25:
+            try:
+                d = np.load(self.samples_file)
+                relaxed = (list(d["closed"]) + relaxed)[-self.KEEP:]
+                habit = (list(d["opened"]) + habit)[-self.KEEP:]
+            except FileNotFoundError:
+                pass
+        if save_samples and len(relaxed) >= 25 and len(habit) >= 25:
             FACE_DB.mkdir(exist_ok=True)
-            np.savez_compressed(MOUTH_SAMPLES, closed=np.array(closed), opened=np.array(opened))
-        if len(closed) < 25 or len(opened) < 25:
-            return False, f"not enough face samples (closed {len(closed)}, open {len(opened)})"
-        X = np.array([mouth_features(c) for c in closed + opened])
-        y = np.array([0] * len(closed) + [1] * len(opened))
+            np.savez_compressed(self.samples_file, closed=np.array(relaxed),
+                                opened=np.array(habit))
+        if len(relaxed) < 25 or len(habit) < 25:
+            return False, f"not enough face samples ({len(relaxed)} + {len(habit)})"
+        X = np.array([region_features(c, self.region) for c in relaxed + habit])
+        y = np.array([0] * len(relaxed) + [1] * len(habit))
         clf = LogisticRegression(C=0.05, max_iter=5000)
         acc = cross_val_score(clf, X, y, cv=StratifiedKFold(5, shuffle=False)).mean()
-        msg = f"accuracy {acc * 100:.0f}% on {len(closed)}+{len(opened)} samples"
+        msg = f"accuracy {acc * 100:.0f}% on {len(relaxed)}+{len(habit)} samples"
         if acc < 0.9:
             return False, msg
         clf.fit(X, y)
-        np.savez(MOUTH_FILE, w=clf.coef_[0].astype(np.float32), b=clf.intercept_[0],
-                 n_closed=len(closed), n_open=len(opened), cv_acc=acc)
+        np.savez(self.file, w=clf.coef_[0].astype(np.float32), b=clf.intercept_[0],
+                 n_closed=len(relaxed), n_open=len(habit), cv_acc=acc)
+        self.w, self.b = clf.coef_[0].astype(np.float32), float(clf.intercept_[0])
         return True, msg
 
 
-class MouthWatch:
-    """Reminds you when your mouth has been open for most of the last window."""
+def MouthModel():
+    return HabitModel("mouth")
+
+
+HABIT_COLS = ["time", "frown", "samples", "mouth", "app"]
+
+
+class FrownLog:
+    """Per minute at the desk -> mood/<date>-frown.csv: share of the minute you were
+    frowning, share your mouth was open, and which app was in front (program name
+    only - never window titles or content)."""
+
+    def __init__(self):
+        self.minute = None
+        self._reset()
+        self.day = time.strftime("%Y-%m-%d")
+        self.tot = self.fr = 0.0         # today: minutes logged, frowning-minutes
+        try:
+            with open(MOOD / f"{self.day}-frown.csv", newline="") as f:
+                for r in csv.DictReader(f):
+                    if r.get("frown"):
+                        self.tot += 1
+                        self.fr += float(r["frown"])
+        except FileNotFoundError:
+            pass
+
+    def _reset(self):
+        self.n = self.k = 0              # frown samples / frowning
+        self.mn = self.mk = 0            # mouth samples / open
+        self.apps = {}
+
+    def add(self, now, frowning=None, mouth_open=None, app=None):
+        m = time.strftime("%Y-%m-%d %H:%M", time.localtime(now))
+        if m != self.minute:
+            self.flush()
+            self.minute = m
+        if frowning is not None:
+            self.n += 1
+            self.k += bool(frowning)
+        if mouth_open is not None:
+            self.mn += 1
+            self.mk += bool(mouth_open)
+        if app:
+            self.apps[app] = self.apps.get(app, 0) + 1
+
+    def flush(self):
+        samples = max(self.n, self.mn)
+        if self.minute and samples >= 10:
+            day, hm = self.minute.split()
+            if day != self.day:
+                self.day, self.tot, self.fr = day, 0.0, 0.0
+            frown = f"{self.k / self.n:.3f}" if self.n >= 10 else ""
+            mouth = f"{self.mk / self.mn:.3f}" if self.mn >= 10 else ""
+            app = max(self.apps, key=self.apps.get) if self.apps else ""
+            if frown:
+                self.tot += 1
+                self.fr += float(frown)
+            MOOD.mkdir(exist_ok=True)
+            path = MOOD / f"{day}-frown.csv"
+            rows = []
+            if path.exists():
+                with open(path, newline="") as f:
+                    rd = csv.DictReader(f)
+                    if rd.fieldnames != HABIT_COLS:      # older file: add the new columns
+                        rows = [{c: r.get(c, "") or "" for c in HABIT_COLS} for r in rd]
+                        with open(path, "w", newline="") as g:
+                            w = csv.DictWriter(g, HABIT_COLS)
+                            w.writeheader()
+                            w.writerows(rows)
+            new = not path.exists()
+            with open(path, "a", newline="") as f:
+                w = csv.writer(f)
+                if new:
+                    w.writerow(HABIT_COLS)
+                w.writerow([hm, frown, samples, mouth, app])
+        self._reset()
+
+    def summary(self) -> str:
+        if self.day != time.strftime("%Y-%m-%d") or not self.tot:
+            return "no data yet today"
+        return f"{self.fr / self.tot * 100:.0f}% of desk time"
+
+
+class HabitWatch:
+    """Reminds you when a habit (mouth open, frowning) held for most of the window."""
 
     def __init__(self, window_s=30.0, gap_min=10.0, frac=0.8):
         self.window_s, self.gap_s, self.frac = window_s, gap_min * 60, frac
@@ -248,8 +366,32 @@ def chart(day: str = None):
         PP.append(pi)
     t, P = tt, np.array(PP)
     order = ["neutral", "happy", "surprised", "sad", "angry", "fearful", "disgust"]
-    fig, (ax, bx) = plt.subplots(2, 1, figsize=(11, 5.5), height_ratios=[3, 1],
-                                 gridspec_kw={"hspace": 0.45})
+    frown_path = MOOD / f"{day}-frown.csv"
+    fr = []
+    if frown_path.exists():
+        with open(frown_path, newline="") as f:
+            fr = [(datetime.strptime(f"{day} {r['time']}", "%Y-%m-%d %H:%M"), float(r["frown"]))
+                  for r in csv.DictReader(f) if r.get("frown")]
+    if fr:
+        fig, (ax, fx, bx) = plt.subplots(3, 1, figsize=(11, 7.5), height_ratios=[3, 1.6, 1],
+                                         gridspec_kw={"hspace": 0.55}, sharex=False)
+        ft = [x[0] for x in fr]
+        fv = np.array([x[1] for x in fr])
+        k2 = min(10, len(fv))
+        fs = np.array([fv[max(0, i - k2 + 1):i + 1].mean() for i in range(len(fv))])
+        fx.bar(ft, fv, width=1 / 1440, color="#f85149", alpha=0.35, label="each minute")
+        fx.plot(ft, fs, color="#f85149", lw=2, label="10-min average")
+        fx.set_ylim(0, 1)
+        fx.set_ylabel("frowning")
+        fx.set_title(f"Frowning (share of each minute) - {fv.mean() * 100:.0f}% of desk time today",
+                     loc="left", fontsize=11)
+        fx.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M"))
+        fx.legend(loc="upper left", bbox_to_anchor=(1.0, 1.0), frameon=False, fontsize=9)
+        for sp in ("top", "right"):
+            fx.spines[sp].set_visible(False)
+    else:
+        fig, (ax, bx) = plt.subplots(2, 1, figsize=(11, 5.5), height_ratios=[3, 1],
+                                     gridspec_kw={"hspace": 0.45})
     ax.stackplot(t, [P[:, NAMES.index(n)] for n in order], labels=order,
                  colors=[COLOURS[n] for n in order], alpha=0.9)
     ax.set_ylim(0, 1)
@@ -278,3 +420,6 @@ def chart(day: str = None):
     fig.savefig(out, dpi=110, bbox_inches="tight")
     plt.close(fig)
     return out
+
+
+MouthWatch = HabitWatch

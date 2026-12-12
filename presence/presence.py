@@ -13,14 +13,19 @@ leave, wake the displays when it sees *your* face again.
   * Hand gestures (depth camera -> media keys, e.g. Spotify): hold your hand still
     towards the camera = play/pause, swipe to your right/left = next/previous.
   * Auto-framing (virtual webcam): digital pan/zoom keeps you framed head-and-shoulders.
-  * When you leave: also pauses whatever media is playing (never touches Zoom).
+  * After 30 s away: pauses whatever media is playing (never touches Zoom).
   * Expression log: your facial expression each minute -> mood/<date>.csv + chart.
   * Open-mouth reminder: after calibrating your mouth (tray), reminds you when your
     mouth stays open for ~30 s.
+  * Frown tracker: after calibrating your brow (tray), tracks how much of the day you
+    frown and reminds you to relax your forehead after ~1 min of frowning.
+  * Weekly report: frowning / sitting / desk time vs the week before, and which apps
+    and hours you frown in (report.py). Built automatically at the start of each week.
   * Visitor log: while you're away, an unknown face close to the desk is photographed
     to visitors/<date>/; you're told when you come back. Photos deleted after 30 days.
 
-Run:  pythonw presence.py            (tray icon; Startup shortcut does this)
+Run:  pythonw presence.py            (tray icon; the DeskPresence scheduled task does this)
+      pythonw presence.py --window   (also open the window right away; else click the tray)
       python  presence.py --dry-run  (log what it would do, don't lock / blank)
       python  presence.py --lock-after 30
 """
@@ -34,11 +39,46 @@ import sys
 import threading
 import time
 from collections import deque
+from pathlib import Path
 
-from common import (HERE, LOG, STATE, VISITORS, WEBCAM_FPS, WEBCAM_H, WEBCAM_W, FaceEngine,
+# ── Start-up guard (before the heavy imports, so a redundant launch costs nothing) ──
+# The DeskPresence scheduled task starts this at logon and again every 2 minutes; while
+# it's running those extra launches are ignored by Task Scheduler. If you Quit from the
+# tray, a marker file keeps it from coming back until your next logon (or until you
+# start it yourself with --start, e.g. the Start-menu shortcut).
+QUIT_FLAG = Path(__file__).resolve().parent / ".quit"
+
+
+def _quit_by_user() -> bool:
+    if "--start" in sys.argv or not QUIT_FLAG.exists():
+        QUIT_FLAG.unlink(missing_ok=True)
+        return False
+    try:
+        import psutil
+        me = os.environ.get("USERNAME", "").lower()
+        logon = max((u.started for u in psutil.users() if u.name.lower() == me),
+                    default=psutil.boot_time())
+    except Exception:
+        return False
+    if QUIT_FLAG.stat().st_mtime > logon:
+        return True                      # quit during this logon session: stay quit
+    QUIT_FLAG.unlink(missing_ok=True)
+    return False
+
+
+if __name__ == "__main__":
+    if _quit_by_user():
+        sys.exit(0)
+    ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\StopwatchDeskPresence")
+    if ctypes.windll.kernel32.GetLastError() == 183:        # already running
+        sys.exit(0)
+
+import numpy as np
+
+from common import (CONFIG, EMB_FILE, HERE, LOG, STATE, VISITORS, WEBCAM_FPS, WEBCAM_H, WEBCAM_W, FaceEngine,
                     face_distance_m, load_config, load_embeddings, match_score, oak_frames)
-from expressions import (MOOD, ExpressionModel, MoodLog, MouthModel, MouthWatch, align,
-                         chart)
+from expressions import (MOOD, ExpressionModel, FrownLog, HabitModel, HabitWatch, MoodLog,
+                         align, chart)
 from framing import Framer
 from gestures import HandGestures
 
@@ -93,11 +133,6 @@ def displays_on():
     user32.mouse_event(MOUSEEVENTF_MOVE, 0, -1, 0, 0)
 
 
-def single_instance() -> bool:
-    kernel32.CreateMutexW(None, False, "Local\\StopwatchDeskPresence")
-    return kernel32.GetLastError() != 183                    # ERROR_ALREADY_EXISTS
-
-
 def log(msg: str):
     line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
     try:
@@ -112,6 +147,38 @@ def log(msg: str):
             f.write(line + "\n")
     except Exception:
         pass
+
+
+_APP_NAMES = {"chrome": "Chrome", "msedge": "Edge", "firefox": "Firefox", "code": "VS Code",
+              "claude": "Claude", "zoom": "Zoom", "outlook": "Outlook", "olk": "Outlook",
+              "winword": "Word", "excel": "Excel", "powerpnt": "PowerPoint", "onenote": "OneNote",
+              "explorer": "File Explorer", "windowsterminal": "Terminal", "spotify": "Spotify",
+              "slack": "Slack", "teams": "Teams", "ms-teams": "Teams", "matlab": "MATLAB",
+              "illustrator": "Illustrator", "photoshop": "Photoshop", "acrobat": "Acrobat",
+              "acrord32": "Acrobat", "pythonw": "Python app", "python": "Python",
+              "lockapp": "", "searchhost": "", "shellexperiencehost": ""}
+_app_cache = {}
+
+
+def foreground_app() -> str:
+    """Friendly name of the program whose window is in front (never its title/content)."""
+    try:
+        hwnd = user32.GetForegroundWindow()
+        pid = wt.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        name = _app_cache.get(pid.value)
+        if name is None:
+            import psutil
+            exe = psutil.Process(pid.value).name().rsplit(".", 1)[0]
+            name = _APP_NAMES.get(exe.lower(), exe)
+            if len(_app_cache) > 500:
+                _app_cache.clear()
+            _app_cache[pid.value] = name
+        return name
+    except Exception:
+        return ""
 
 
 def watch_notify(msg: str):
@@ -342,6 +409,13 @@ class Presence:
         self.framer = Framer()
         self.rebuild = False             # camera pipeline must be rebuilt (webcam toggled)
         self.notify = lambda title, msg: None     # set by the tray
+        self._media_paused = False
+        self.db = None                   # your face signatures
+        self.preview_on = False          # the window is open: keep the latest frame
+        self.preview = None              # (frame, [(face, dist m, score or None)], framing on)
+        self.enroll = None               # face enrollment in progress
+        self.last_info = {}              # for the window: your distance / score etc.
+        self.now_vals = {}               # "right now": key -> (smoothed value, time)
         self.last_active = time.time()
         # sit timer + desk time today
         self.seated_since = None
@@ -363,8 +437,12 @@ class Presence:
         self.mood_on = bool(st.get("mood", True))
         self.mouth_on = bool(st.get("mouth", True))
         self.mood = MoodLog()
-        self.mouth = MouthModel()
-        self.mouth_watch = MouthWatch(cfg["mouth_open_s"], cfg["mouth_remind_gap_min"])
+        self.mouth = HabitModel("mouth")
+        self.mouth_watch = HabitWatch(cfg["mouth_open_s"], cfg["mouth_remind_gap_min"], 0.8)
+        self.frown_on = bool(st.get("frown", True))
+        self.brow = HabitModel("brow")
+        self.frown_watch = HabitWatch(cfg["frown_s"], cfg["frown_remind_gap_min"], 0.7)
+        self.frown_log = FrownLog()
         self.calib = None                # mouth calibration in progress
         # visitor log
         self.visitors_on = bool(st.get("visitors", True))
@@ -405,28 +483,36 @@ class Presence:
         log(f"open-mouth reminder {'on' if self.mouth_on else 'off'}")
         self.on_change()
 
-    # Mouth calibration, guided by voice: close / open / close / open, ~5 s each.
+    # Calibration, guided by voice: relaxed / habit / relaxed / habit, ~5 s each.
     # Alternating keeps the model from learning "early vs late" (head pose, light)
-    # instead of your mouth. Samples start ~1.5 s after each instruction.
-    CAL = [("say_closed1", 3.0), ("closed1", 4.5), ("say_open1", 1.5), ("open1", 4.5),
-           ("say_closed2", 1.5), ("closed2", 4.5), ("say_open2", 1.5), ("open2", 4.5)]
-    SAY = {"say_closed1": "Mouth calibration. Close your mouth.",
-           "say_open1": "Open your mouth.",
-           "say_closed2": "Close.",
-           "say_open2": "Open.",
-           None: "Done."}
+    # instead of your face. Samples start ~1.5 s after each instruction.
+    CAL = [("say_neg1", 3.0), ("neg1", 4.5), ("say_pos1", 1.5), ("pos1", 4.5),
+           ("say_neg2", 1.5), ("neg2", 4.5), ("say_pos2", 1.5), ("pos2", 4.5)]
+    CAL_TEXT = {
+        "mouth": {"title": "Mouth calibration",
+                  "how": "Face the screen and follow the voice: close your mouth, then open it.",
+                  "say_neg1": "Mouth calibration. Close your mouth.", "say_pos1": "Open your mouth.",
+                  "say_neg2": "Close.", "say_pos2": "Open.", None: "Done."},
+        "brow": {"title": "Frown calibration",
+                 "how": "Face the screen and follow the voice. When it says frown, frown the "
+                        "way you do when you concentrate - not an exaggerated face.",
+                 "say_neg1": "Frown calibration. Relax your face.",
+                 "say_pos1": "Now frown, like when you concentrate.",
+                 "say_neg2": "Relax.", "say_pos2": "Frown.", None: "Done."},
+    }
 
-    def start_calibration(self):
+    def start_calibration(self, kind="mouth"):
+        t = self.CAL_TEXT[kind]
         if self.calib or self.state != "present":
-            self.notify("Mouth calibration", "Can't start now - sit at the desk first.")
+            self.notify(t["title"], "Can't start now - sit at the desk first.")
             return
-        self.calib = {"start": time.time(), "phase": None, "closed": [], "open": []}
-        log("mouth calibration: started")
-        self.notify("Mouth calibration (20 s)",
-                    "Face the screen and follow the voice: close your mouth, then open it.")
+        self.calib = {"kind": kind, "start": time.time(), "phase": None, "neg": [], "pos": []}
+        log(f"{kind} calibration: started")
+        self.notify(f"{t['title']} (25 s)", t["how"])
 
     def _calibrate(self, now, crop):
         c = self.calib
+        text = self.CAL_TEXT[c["kind"]]
         t = now - c["start"]
         phase, end = None, 0
         for name, dur in self.CAL:
@@ -436,47 +522,151 @@ class Presence:
                 break
         if phase != c["phase"]:
             c["phase"] = phase
-            if phase in self.SAY:
-                say(self.SAY[phase])
-        if phase and phase[:-1] in ("closed", "open") and crop is not None:
+            if phase in text:
+                say(text[phase])
+        if phase and phase[:-1] in ("neg", "pos") and crop is not None:
             c[phase[:-1]].append(crop)
         if phase is None:
             self.calib = None
-            threading.Thread(target=self._train_mouth, args=(c["closed"], c["open"]),
+            threading.Thread(target=self._train, args=(c["kind"], c["neg"], c["pos"]),
                              daemon=True).start()
 
-    def _train_mouth(self, closed, opened):
+    def _train(self, kind, neg, pos):
+        model = HabitModel(kind)
         try:
-            ok, msg = MouthModel.train(closed, opened)
+            ok, msg = model.train(neg, pos)
         except Exception as e:
             ok, msg = False, f"error: {e}"
-        log(f"mouth calibration: {'done' if ok else 'failed'} - {msg}")
+        log(f"{kind} calibration: {'done' if ok else 'failed'} - {msg}")
+        title = self.CAL_TEXT[kind]["title"]
         if ok:
-            self.mouth = MouthModel()
-            self.notify("Mouth calibration done", f"Open-mouth reminder is ready ({msg}).")
+            if kind == "mouth":
+                self.mouth = model
+            else:
+                self.brow = model
+            self.notify(f"{title} done", f"Ready ({msg}).")
         else:
-            self.notify("Mouth calibration didn't work",
-                        f"{msg}. Try again: keep facing the screen, clearly closed vs open.")
+            self.notify(f"{title} didn't work",
+                        f"{msg}. Try again, keep facing the screen and make the two clearly different.")
         self.on_change()
 
     def _face_analysis(self, now, img, me_face):
-        """Expression log, mouth calibration / reminder, for your recognised face."""
+        """Expression log, calibration, open-mouth and frown tracking for your face."""
         crop = align(img, me_face) if me_face is not None else None
         if self.calib:
             self._calibrate(now, crop)
             return
         if crop is None:
             self.mouth_watch.feed(now, None)
+            self.frown_watch.feed(now, None)
             return
-        if self.mood_on:
-            self.mood.add(now, self.fer.probs(crop))
-        if self.mouth_on and self.mouth.ready and self.state == "present":
-            p = self.mouth.p_open(crop)
-            if self.mouth_watch.feed(now, p):
+        if self.mood_on or self.preview_on:
+            probs = self.fer.probs(crop)
+            self._live("expr", probs, now)
+            if self.mood_on:
+                self.mood.add(now, probs)
+        at_desk = self.state == "present"
+        pm = None
+        if self.mouth.ready:
+            pm = self.mouth.p(crop)
+            self._live("mouth", pm, now)
+        if self.mouth_on and self.mouth.ready and at_desk:
+            if self.mouth_watch.feed(now, pm):
                 log("mouth: open for a while -> reminder")
                 self.notify("Mouth open", "Your mouth has been open for a while - "
                             "close it and breathe through your nose.")
                 watch_notify("Close your mouth")
+        p = None
+        if self.brow.ready:
+            p = self.brow.p(crop)
+            self._live("brow", p, now)
+        if at_desk and (p is not None or pm is not None):
+            self.frown_log.add(now, None if p is None else p > 0.5,
+                               None if pm is None else pm > 0.5, foreground_app())
+        if self.brow.ready and at_desk:
+            if self.frown_on and self.frown_watch.feed(now, p):
+                log("frown: frowning for a while -> reminder")
+                self.notify("Relax your forehead",
+                            "You've been frowning for about a minute. Soften your brow and eyes, "
+                            "drop your shoulders, take a slow breath.")
+                watch_notify("Relax your brow")
+
+    def _live(self, key, value, now, tau=2.5):
+        """Smoothed 'right now' readings for the window (~2.5 s average)."""
+        prev = self.now_vals.get(key)
+        if prev is None or now - prev[1] > 5:
+            v = value
+        else:
+            k = 1 - np.exp(-(now - prev[1]) / tau)
+            v = prev[0] + (value - prev[0]) * k
+        self.now_vals[key] = (v, now)
+
+    # ── window actions ──
+    def set_setting(self, key, value):
+        """Change a setting now and keep it in config.json."""
+        self.cfg[key] = value
+        if key == "sit_remind_min" and self.seated_since:
+            self.next_remind = max(time.time(), self.seated_since + value * 60)
+        try:
+            d = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+            d[key] = value
+            CONFIG.write_text(json.dumps(d, indent=2))
+        except Exception as e:
+            log(f"config save failed: {e}")
+        log(f"setting: {key} = {value}")
+        self.on_change()
+
+    def test_screens(self):
+        def run():
+            log("test: screens off for 3 s")
+            displays_off()
+            time.sleep(3)
+            displays_on()
+        threading.Thread(target=run, daemon=True).start()
+
+    def start_enroll(self, add: bool):
+        if self.enroll or self.calib:
+            return
+        self.enroll = {"add": add, "start": time.time(), "embs": [], "last": 0.0}
+        log(f"face enrollment ({'add samples' if add else 'replace'}): started")
+        say("Face enrollment. Look at the screen, and slowly turn your head a little.")
+        self.notify("Face enrollment (about 15 s)",
+                    "Only you in view. Look at the screen and turn your head a little, "
+                    "slowly - left, right, up, down.")
+
+    def _enroll_step(self, now, img, faces, fx, eng):
+        e = self.enroll
+        if len(faces) == 1 and faces[0][-1] >= 0.9 and face_distance_m(faces[0], fx) <= 1.5 \
+                and now - e["last"] >= 0.3:
+            e["embs"].append(eng.embed(img, faces[0]))
+            e["last"] = now
+        if len(e["embs"]) < 30 and now - e["start"] < 25:
+            return
+        self.enroll = None
+        n = len(e["embs"])
+        if n < 20:
+            log(f"face enrollment: failed - only {n} good samples")
+            say("Enrollment failed.")
+            self.notify("Face enrollment didn't work",
+                        f"Only {n} good views of your face. Make sure only you are in view, "
+                        "within 1.5 m, and try again.")
+            return
+        new = np.array(e["embs"], np.float32)
+        if e["add"] and EMB_FILE.exists():
+            new = np.concatenate([np.load(EMB_FILE), new])
+        EMB_FILE.parent.mkdir(exist_ok=True)
+        np.save(EMB_FILE, new)
+        self.db = load_embeddings()
+        log(f"face enrollment: saved {len(new)} signatures ({n} new)")
+        say("Done.")
+        self.notify("Face enrollment done", f"{len(new)} face signatures saved.")
+        self.on_change()
+
+    def toggle_frown(self):
+        self.frown_on = not self.frown_on
+        save_state(frown=self.frown_on)
+        log(f"frown reminder {'on' if self.frown_on else 'off'}")
+        self.on_change()
 
     def toggle_visitors(self):
         self.visitors_on = not self.visitors_on
@@ -502,7 +692,7 @@ class Presence:
             if self.seated_since is None:
                 self.seated_since = last_active
                 self.next_remind = now + self.cfg["sit_remind_min"] * 60
-            elif now >= self.next_remind:
+            elif now >= self.next_remind and self.cfg["sit_remind"]:
                 mins = (now - self.seated_since) / 60
                 self.next_remind = now + self.cfg["sit_repeat_min"] * 60
                 log(f"sit: {mins:.0f} min at the desk -> reminder")
@@ -517,6 +707,32 @@ class Presence:
         if m != self._minute:            # keep the tray tooltip's minutes fresh
             self._minute = m
             self.on_change()
+            self._weekly_report_due()
+
+    def _weekly_report_due(self):
+        """Once a week (first time you're at the desk that week): build last week's
+        report in the background and tell you it's ready."""
+        import datetime as dt
+        today = dt.date.today()
+        week = "%d-W%02d" % today.isocalendar()[:2]
+        if self.state != "present" or load_state().get("report_week") == week:
+            return
+        save_state(report_week=week)
+        last_sunday = today - dt.timedelta(days=today.weekday() + 1)
+
+        def run():
+            try:
+                import report
+                self.frown_log.flush()
+                path = report.build(last_sunday)
+                if path:
+                    log(f"weekly report: {path.name}")
+                    self.notify("Your weekly report is ready",
+                                "Last week's frowning, sitting and desk time vs the week before. "
+                                "Open it from the tray icon: Weekly report.")
+            except Exception as e:
+                log(f"weekly report failed: {e}")
+        threading.Thread(target=run, daemon=True).start()
 
     def toggle_webcam(self):
         self.webcam_on = not self.webcam_on
@@ -555,8 +771,6 @@ class Presence:
             log(f"[dry run] would: {what}")
             return
         if what == "leave":
-            if self.cfg["pause_media"]:
-                threading.Thread(target=pause_media, daemon=True).start()
             if self.cfg["lock"]:
                 lock_windows()
             if self.cfg["displays_off"]:
@@ -590,6 +804,17 @@ class Presence:
                 f"locks in {max(0, self.cfg['lock_after_s'] - (now - last_active)):.0f}s"
                 if self.mode == "present" else
                 f"tick: away, faces in view {n_faces}, input {idle:.0f}s ago")
+        gone = now - last_active
+        if gone < 5:
+            self._media_paused = False       # you're back: next absence pauses again
+        elif (self.cfg["pause_media"] and not self._media_paused
+              and gone >= self.cfg["pause_media_after_s"]):
+            self._media_paused = True
+            log(f"media: gone {gone:.0f}s -> pausing what's playing")
+            if self.dry:
+                log("[dry run] would: pause media")
+            else:
+                threading.Thread(target=pause_media, daemon=True).start()
         if self.mode == "present":
             if now - last_active >= self.cfg["lock_after_s"]:
                 self.mode = "away"
@@ -625,14 +850,13 @@ class Presence:
     def run(self):
         eng = FaceEngine()
         self.fer = ExpressionModel()
-        db = load_embeddings()
-        if db is None:
-            log("no face enrolled - run enroll.py first")
+        self.db = load_embeddings()
+        if self.db is None:
+            log("no face enrolled - enroll from the window (or run enroll.py)")
             self._set("not enrolled")
-            return
-        thr, max_d = self.cfg["match_threshold"], self.cfg["max_distance_m"]
-        log(f"started: {len(db)} signatures, lock after {self.cfg['lock_after_s']}s"
-            + (" [DRY RUN]" if self.dry else ""))
+        else:
+            log(f"started: {len(self.db)} signatures, lock after {self.cfg['lock_after_s']}s"
+                + (" [DRY RUN]" if self.dry else ""))
         backoff = 2
         while not self.stop.is_set():
             self.rebuild = False
@@ -653,12 +877,27 @@ class Presence:
                     backoff = 2
                     now = time.time()
                     faces = eng.faces(img)
+                    if self.enroll:
+                        self._enroll_step(now, img, faces, fx, eng)
+                    db = self.db
+                    thr, max_d = self.cfg["match_threshold"], self.cfg["max_distance_m"]
                     scored = []                  # (face, distance m, similarity to you)
-                    for f in faces[:3]:
+                    view = []                    # every face, for the window
+                    for i, f in enumerate(faces):
                         d = face_distance_m(f, fx)
-                        if d <= max_d:
-                            scored.append((f, d, match_score(db, eng.embed(img, f))))
+                        sc = None
+                        if i < 3 and d <= max_d and db is not None:
+                            sc = match_score(db, eng.embed(img, f))
+                            scored.append((f, d, sc))
+                        view.append((f, d, sc))
+                    if self.preview_on:
+                        self.preview = (img, view, self.webcam_on and self.framing_on)
+                    if db is None:
+                        self._set("not enrolled")
+                        continue
                     me = [x for x in scored if x[2] >= thr]
+                    if me:
+                        self.last_info = {"t": now, "dist": me[0][1], "score": me[0][2]}
                     recognised = bool(me)
                     if me:                       # gestures: a hand must be nearer than you
                         self.hands.face_m, self._face_seen = me[0][1], now
@@ -708,8 +947,6 @@ def tray_image(state: str):
 
 
 def main():
-    if not single_instance():
-        sys.exit("already running")
     import cv2
     # Many small images: OpenCV's thread pool costs more than it saves here.
     cv2.setNumThreads(int(os.environ.get("PRESENCE_CV_THREADS", "1")))
@@ -742,6 +979,7 @@ def main():
 
     def show_chart():
         pres.mood.flush()
+        pres.frown_log.flush()
         path = chart()
         if path:
             os.startfile(path)
@@ -752,15 +990,57 @@ def main():
         VISITORS.mkdir(exist_ok=True)
         os.startfile(VISITORS)
 
+    def show_report():
+        import report
+        pres.mood.flush()
+        pres.frown_log.flush()
+        path = report.build()
+        if path:
+            os.startfile(path)
+        else:
+            notify("Weekly report", "No data yet for the last 7 days.")
+
+    # The window (tkinter) lives on the main thread; tray clicks arrive on pystray's
+    # thread and are handed over through this queue.
+    import queue
+    import tkinter as tk
+    from window import PresenceWindow
+    ui = queue.Queue()
+    root = tk.Tk()
+    root.withdraw()
+    win = PresenceWindow(root, pres, lambda: ui.put(show_chart), lambda: ui.put(open_visitors),
+                         icon_image=tray_image("present"), show_report=lambda: ui.put(show_report))
+
+    def pump():
+        while True:
+            try:
+                fn = ui.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
+            except Exception as e:
+                log(f"window: {e}")
+        root.after(100, pump)
+
     def quit_(icon_, _item):
+        log("quit from the tray (stays off until next logon or a manual start)")
+        try:
+            QUIT_FLAG.write_text("quit by user")
+        except Exception:
+            pass
         pres.stop.set()
         icon_.stop()
+        ui.put(root.quit)
 
     icon.menu = pystray.Menu(
+        pystray.MenuItem("Open window", lambda: ui.put(win.show), default=True),
         pystray.MenuItem(lambda _i: f"Status: {pres.state}", None, enabled=False),
         pystray.MenuItem(sit_line, None, enabled=False),
         pystray.MenuItem(lambda _i: f"Expression today: {pres.mood.summary()}", None,
                          enabled=False),
+        pystray.MenuItem(lambda _i: f"Frowning today: {pres.frown_log.summary()}", None,
+                         enabled=False, visible=lambda _i: pres.brow.ready),
         pystray.MenuItem("Pause 30 min", lambda: pres.pause(1800)),
         pystray.MenuItem(lambda _i: "Resume" if pres.paused_until else "Pause",
                          lambda: pres.resume() if pres.paused_until else pres.pause()),
@@ -773,11 +1053,17 @@ def main():
         pystray.MenuItem("Expression log", lambda: pres.toggle_mood(),
                          checked=lambda _i: pres.mood_on),
         pystray.MenuItem("Expression chart (today)", show_chart),
+        pystray.MenuItem("Weekly report", lambda: ui.put(show_report)),
         pystray.MenuItem(lambda _i: "Open-mouth reminder" + ("" if pres.mouth.ready
                                                              else " (calibrate first)"),
                          lambda: pres.toggle_mouth(), checked=lambda _i: pres.mouth_on,
                          enabled=lambda _i: pres.mouth.ready),
-        pystray.MenuItem("Calibrate mouth...", lambda: pres.start_calibration()),
+        pystray.MenuItem("Calibrate mouth...", lambda: pres.start_calibration("mouth")),
+        pystray.MenuItem(lambda _i: "Frown reminder" + ("" if pres.brow.ready
+                                                        else " (calibrate first)"),
+                         lambda: pres.toggle_frown(), checked=lambda _i: pres.frown_on,
+                         enabled=lambda _i: pres.brow.ready),
+        pystray.MenuItem("Calibrate frown...", lambda: pres.start_calibration("brow")),
         pystray.MenuItem("Visitor log", lambda: pres.toggle_visitors(),
                          checked=lambda _i: pres.visitors_on),
         pystray.MenuItem("Visitor photos", open_visitors),
@@ -792,7 +1078,16 @@ def main():
             log("presence thread crashed:\n" + traceback.format_exc())
             pres._set("camera offline")
     threading.Thread(target=run_logged, daemon=True).start()
-    icon.run()
+    icon.run_detached()
+    if "--window" in sys.argv:
+        ui.put(win.show)
+    root.after(100, pump)
+    root.mainloop()
+    pres.stop.set()
+    try:
+        icon.stop()
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":

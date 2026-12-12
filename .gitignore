@@ -38,3 +38,4 @@ presence/*.log
 presence/state.json
 presence/visitors/
 presence/mood/
+presence/.quit
