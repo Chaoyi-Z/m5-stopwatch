@@ -45,8 +45,44 @@ to "OBS Virtual Camera", which Camera / Teams / Zoom can select.
   webcam error only turns the webcam off. The choice is remembered (`state.json`).
 - Cost while on: ~390 Mbit/s on the camera link and ~0.8 CPU core. Turn it off when not on a call.
 
+## Sit timer
+
+After 50 minutes at the desk you get a Windows notification and the StopWatch buzzes
+("Stand up! Seated 50 min"), then again every 10 minutes. Being gone for 2 minutes (no
+face, no keyboard/mouse) counts as a break and resets the timer. The tray menu shows how
+long you've been seated and your total desk time today. Settings: `sit_remind_min`,
+`sit_repeat_min`, `sit_break_s`, `sit_notify_watch`.
+
+## Hand gestures (Spotify and other media)
+
+The depth camera watches for a hand held towards the camera, nearer than 45 cm and at
+least 20 cm nearer than your face. Gestures send Windows media keys, so they control
+Spotify, YouTube in a browser, and so on:
+
+| Gesture | Action |
+|---|---|
+| Hold your open hand still, facing the camera, ~1 s | play / pause |
+| Swipe to your right | next track |
+| Swipe to your left | previous track |
+
+Each gesture fires once; lower your hand before the next. Only active while you're at
+the desk (not paused or away). Tray > Hand gestures turns it off, which also stops the
+depth stream. Setting: `gesture_near_m`.
+
+## Visitor log
+
+While you're away (locked, or no face and no input for 30 s), an unknown face within
+1 m of the camera, seen in 3 of 4 frames, is photographed to `presence/visitors/<date>/`:
+one photo when they arrive, then one a minute, up to 10 per visit. A photo is dropped if
+it turns out to be you (recognised within 4 s). When you come back you get a
+notification and a StopWatch buzz. Tray > Visitor photos opens the folder; photos older
+than 30 days are deleted. Settings: `visitor_max_m`, `visitor_max_score`,
+`visitor_keep_days`. Tray > Visitor log turns it off.
+
 ## Privacy
 
-Frames are processed in memory and never saved. Enrollment stores only 128-number face
-signatures in `presence/face_db/me.npy`, which stays on this PC and is gitignored.
-Delete that folder to forget your face.
+Frames are processed in memory. Enrollment stores only 128-number face signatures in
+`presence/face_db/me.npy`. The only images saved are visitor-log photos in
+`presence/visitors/` (turn the log off in the tray to stop them). Both stay on this PC
+and are gitignored. Delete `face_db/` to forget your face. The visitor log photographs
+other people; check that's acceptable where your desk is.

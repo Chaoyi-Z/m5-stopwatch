@@ -8,6 +8,12 @@ leave, wake the displays when it sees *your* face again.
   * Other people's faces neither keep it awake nor wake it.
   * Does nothing while: paused from the tray, the camera is offline, or you're using
     the PC over Remote Desktop (locking would drop the RDP session).
+  * Sit timer: after 50 min at the desk without a 2-min break, a reminder to stand up
+    (Windows notification + StopWatch buzz). Tray shows time seated / at desk today.
+  * Hand gestures (depth camera -> media keys, e.g. Spotify): hold your hand still
+    towards the camera = play/pause, swipe to your right/left = next/previous.
+  * Visitor log: while you're away, an unknown face close to the desk is photographed
+    to visitors/<date>/; you're told when you come back. Photos deleted after 30 days.
 
 Run:  pythonw presence.py            (tray icon; Startup shortcut does this)
       python  presence.py --dry-run  (log what it would do, don't lock / blank)
@@ -16,13 +22,18 @@ Run:  pythonw presence.py            (tray icon; Startup shortcut does this)
 import ctypes
 import ctypes.wintypes as wt
 import json
+import os
+import shutil
 import sys
 import threading
 import time
 from collections import deque
 
-from common import (LOG, STATE, WEBCAM_FPS, WEBCAM_H, WEBCAM_W, FaceEngine,
+from common import (HERE, LOG, STATE, VISITORS, WEBCAM_FPS, WEBCAM_H, WEBCAM_W, FaceEngine,
                     face_distance_m, load_config, load_embeddings, match_score, oak_frames)
+from gestures import HandGestures
+
+WATCH_NOTIFY = HERE.parent / "bridge" / "notify.json"    # the bridge buzzes the StopWatch
 
 user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
 user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
@@ -92,6 +103,104 @@ def log(msg: str):
             f.write(line + "\n")
     except Exception:
         pass
+
+
+def watch_notify(msg: str):
+    """Buzz the StopWatch with a short message (via the bridge's notify.json)."""
+    try:
+        WATCH_NOTIFY.write_text(json.dumps({"ts": time.time(), "msg": msg,
+                                            "kind": "notification"}), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def fmt_min(seconds: float) -> str:
+    m = int(seconds // 60)
+    return f"{m // 60}h {m % 60:02d}m" if m >= 60 else f"{m} min"
+
+
+# ── Visitor log ─────────────────────────────────────────────────────────────────
+
+class VisitorLog:
+    """Photos of unknown faces close to the desk while you're away.
+
+    A face counts when it's within visitor_max_m, scores clearly below your match
+    threshold, and is seen in 3 of 4 frames. A photo is only kept if you aren't
+    recognised in the next 4 s (so your own face at an odd angle as you sit back down
+    isn't logged). One photo per visit, then one a minute, max 10 per visit."""
+
+    CONFIRM_S, NEW_VISIT_S, EVERY_S, PER_VISIT = 4.0, 30.0, 60.0, 10
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.seen = deque(maxlen=4)
+        self.pending = None            # (t, image, first photo of a visit)
+        self.visit_last = 0.0          # last time a visitor was seen
+        self.visit_shots = 0
+        self.last_shot = 0.0
+        self.unreported_visits = 0
+        self.unreported_photos = 0
+        self.cleanup()
+
+    def cleanup(self):
+        if not VISITORS.exists():
+            return
+        cutoff = time.strftime("%Y-%m-%d",
+                               time.localtime(time.time() - 86400 * self.cfg["visitor_keep_days"]))
+        for d in VISITORS.iterdir():
+            if d.is_dir() and len(d.name) == 10 and d.name < cutoff:
+                shutil.rmtree(d, ignore_errors=True)
+                log(f"visitors: deleted old photos {d.name}")
+
+    def observe(self, now, img, strangers, recognised, watching):
+        if recognised or not watching:
+            self.seen.clear()
+            if self.pending:             # recognised / back at the keyboard within 4 s: it was you
+                if not recognised and now - self.pending[0] >= self.CONFIRM_S:
+                    self._save(*self.pending)
+                self.pending = None
+            return
+        self.seen.append(bool(strangers))
+        if self.pending and now - self.pending[0] >= self.CONFIRM_S:
+            self._save(*self.pending)
+            self.pending = None
+        if not strangers or sum(self.seen) < 3:
+            return
+        new_visit = now - self.visit_last > self.NEW_VISIT_S
+        self.visit_last = now
+        if new_visit:
+            self.visit_shots = 0
+        if self.pending or self.visit_shots >= self.PER_VISIT:
+            return
+        if new_visit or now - self.last_shot >= self.EVERY_S:
+            import cv2
+            shot = img.copy()
+            for f, d, sc in strangers:
+                x, y, w, h = map(int, f[:4])
+                cv2.rectangle(shot, (x, y), (x + w, y + h), (0, 0, 255), 2)
+                cv2.putText(shot, f"{d:.1f} m", (x, max(15, y - 6)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+            cv2.putText(shot, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+                        (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+            self.pending = (now, shot, new_visit)
+            self.last_shot = now
+            self.visit_shots += 1
+
+    def _save(self, t, shot, new_visit):
+        import cv2
+        day = VISITORS / time.strftime("%Y-%m-%d", time.localtime(t))
+        day.mkdir(parents=True, exist_ok=True)
+        path = day / time.strftime("%H%M%S.jpg", time.localtime(t))
+        cv2.imwrite(str(path), shot, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        self.unreported_photos += 1
+        self.unreported_visits += new_visit
+        log(f"visitor: unknown face at your desk -> {path.relative_to(HERE)}")
+
+    def report(self):
+        """(visits, photos) since the last report."""
+        r = (self.unreported_visits, self.unreported_photos)
+        self.unreported_visits = self.unreported_photos = 0
+        return r
 
 
 # ── Virtual webcam ──────────────────────────────────────────────────────────────
@@ -172,8 +281,77 @@ class Presence:
         self.stop = threading.Event()
         self.on_change = lambda: None
         self.webcam = VirtualWebcam()
-        self.webcam_on = bool(load_state().get("webcam", False))
+        st = load_state()
+        self.webcam_on = bool(st.get("webcam", False))
         self.rebuild = False             # camera pipeline must be rebuilt (webcam toggled)
+        self.notify = lambda title, msg: None     # set by the tray
+        self.last_active = time.time()
+        # sit timer + desk time today
+        self.seated_since = None
+        self.next_remind = 0.0
+        self.desk_day = st.get("desk_day", "")
+        self.desk_s = float(st.get("desk_s", 0)) if self.desk_day == time.strftime("%Y-%m-%d") else 0.0
+        self._desk_t = time.time()
+        self._desk_saved = 0.0
+        self._minute = -1
+        # hand gestures
+        self.gestures_on = bool(st.get("gestures", True))
+        self.hands = HandGestures(cfg["gesture_near_m"],
+                                  on_gesture=lambda a: log(f"gesture: {a}"),
+                                  on_hand=lambda mm: log(f"gesture: hand in view at {mm / 10:.0f} cm"),
+                                  on_note=lambda m: log(f"gesture: {m}"))
+        self.hands.enabled = lambda: self.gestures_on and self.state == "present"
+        self._face_seen = 0.0
+        # visitor log
+        self.visitors_on = bool(st.get("visitors", True))
+        self.visitors = VisitorLog(cfg)
+
+    def toggle_gestures(self):
+        self.gestures_on = not self.gestures_on
+        save_state(gestures=self.gestures_on)
+        log(f"hand gestures {'on' if self.gestures_on else 'off'}")
+        self.rebuild = True              # depth stream only runs while gestures are on
+        self.on_change()
+
+    def toggle_visitors(self):
+        self.visitors_on = not self.visitors_on
+        save_state(visitors=self.visitors_on)
+        log(f"visitor log {'on' if self.visitors_on else 'off'}")
+        self.on_change()
+
+    def seated_s(self) -> float:
+        return time.time() - self.seated_since if self.seated_since else 0.0
+
+    def _sit(self, now: float, last_active: float):
+        """Sit timer + desk time today. Runs every frame while on the local console."""
+        today = time.strftime("%Y-%m-%d")
+        if today != self.desk_day:
+            self.desk_day, self.desk_s = today, 0.0
+        dt, self._desk_t = min(now - self._desk_t, 2.0), now
+        if now - last_active < 60:
+            self.desk_s += dt
+        if now - self._desk_saved >= 60:
+            self._desk_saved = now
+            save_state(desk_day=self.desk_day, desk_s=round(self.desk_s))
+        if now - last_active < self.cfg["sit_break_s"]:
+            if self.seated_since is None:
+                self.seated_since = now
+                self.next_remind = now + self.cfg["sit_remind_min"] * 60
+            elif now >= self.next_remind:
+                mins = (now - self.seated_since) / 60
+                self.next_remind = now + self.cfg["sit_repeat_min"] * 60
+                log(f"sit: {mins:.0f} min at the desk -> reminder")
+                self.notify("Time to stand up", f"You've been sitting for {fmt_min(now - self.seated_since)}. "
+                            "Stretch, walk, rest your eyes - the timer resets after a 2-min break.")
+                if self.cfg["sit_notify_watch"]:
+                    watch_notify(f"Stand up! Seated {mins:.0f} min")
+        elif self.seated_since is not None:
+            log(f"sit: break - had been seated {fmt_min(last_active - self.seated_since)}")
+            self.seated_since = None
+        m = int(now // 60)
+        if m != self._minute:            # keep the tray tooltip's minutes fresh
+            self._minute = m
+            self.on_change()
 
     def toggle_webcam(self):
         self.webcam_on = not self.webcam_on
@@ -224,15 +402,19 @@ class Presence:
         self.hits.append(recognised)
         if recognised:
             self.last_me = now
+        console = on_local_console()
+        idle = idle_seconds()
+        last_active = max(self.last_me, now - idle)
+        if console:
+            self.last_active = last_active
+            self._sit(now, last_active)  # keeps counting while paused (you're still sitting)
         if self.paused:
             self._set("paused")
             return
-        if not on_local_console():
+        if not console:
             self.last_me = now           # don't count remote time as "away"
             self._set("remote")
             return
-        idle = idle_seconds()
-        last_active = max(self.last_me, now - idle)
         # Heartbeat for diagnosing, only while counting down to a lock or away.
         if now - self._last_tick >= 10 and (now - last_active >= 10 or self.mode == "away"):
             self._last_tick = now
@@ -252,10 +434,26 @@ class Presence:
                 self.last_me = now
                 log("back: recognised you -> displays on")
                 self._act("back")
+                self._report_visitors()
             elif idle < 3:
                 self.mode = "present"    # signed in / used without being seen
                 log("back: keyboard/mouse input")
+                self._report_visitors()
         self._set(self.mode)
+
+    def _report_visitors(self):
+        visits, photos = self.visitors.report()
+        if photos:
+            msg = f"{visits} visit{'s' * (visits != 1)} at your desk while you were away"
+            log(f"visitors: {msg} ({photos} photo{'s' * (photos != 1)})")
+            self.notify("Someone was at your desk",
+                        f"{msg} - {photos} photo{'s' * (photos != 1)}. Tray > Visitor photos.")
+            watch_notify(f"{visits} visitor{'s' * (visits != 1)} at desk")
+
+    def watching(self, now) -> bool:
+        """Visitor log is active: you've left (locked, or no face/input for 30 s)."""
+        return (self.visitors_on and self.state in ("present", "away")
+                and (self.mode == "away" or now - self.last_active >= 30))
 
     def run(self):
         eng = FaceEngine()
@@ -273,7 +471,8 @@ class Presence:
             sink = self.webcam.send if self.webcam_on else None
             if sink is None:
                 self.webcam.close()          # apps see the "camera off" placeholder
-            gen = oak_frames(self.cfg["fps"], webcam_sink=sink)
+            depth = self.hands.feed if self.gestures_on else None
+            gen = oak_frames(self.cfg["fps"], webcam_sink=sink, depth_sink=depth)
             try:
                 for img, fx in gen:
                     if self.stop.is_set():
@@ -281,15 +480,23 @@ class Presence:
                     if self.rebuild:
                         break                # webcam toggled: reopen with/without it
                     backoff = 2
-                    recognised = False
+                    now = time.time()
                     faces = eng.faces(img)
+                    scored = []                  # (face, distance m, similarity to you)
                     for f in faces[:3]:
-                        if face_distance_m(f, fx) > max_d:
-                            continue
-                        if match_score(db, eng.embed(img, f)) >= thr:
-                            recognised = True
-                            break
-                    self.step(recognised, time.time(), len(faces))
+                        d = face_distance_m(f, fx)
+                        if d <= max_d:
+                            scored.append((f, d, match_score(db, eng.embed(img, f))))
+                    me = [x for x in scored if x[2] >= thr]
+                    recognised = bool(me)
+                    if me:                       # gestures: a hand must be nearer than you
+                        self.hands.face_m, self._face_seen = me[0][1], now
+                    elif now - self._face_seen > 3:
+                        self.hands.face_m = None
+                    self.step(recognised, now, len(faces))
+                    strangers = [x for x in scored if x[1] <= self.cfg["visitor_max_m"]
+                                 and x[2] < self.cfg["visitor_max_score"]]
+                    self.visitors.observe(now, img, strangers, recognised, self.watching(now))
             except Exception as e:
                 # Camera gone: never lock on stale info. Retry with backoff.
                 self._set("camera offline")
@@ -332,11 +539,27 @@ def main():
     import pystray
     icon = pystray.Icon("desk_presence", tray_image("starting"), "Desk presence")
 
+    def sit_line(_i=None):
+        seated = f"seated {fmt_min(pres.seated_s())}" if pres.seated_since else "not seated"
+        return f"{seated} · at desk today {fmt_min(pres.desk_s)}"
+
     def refresh():
         icon.icon = tray_image(pres.state)
-        icon.title = f"Desk presence: {pres.state}" + (" (dry run)" if dry else "")
+        icon.title = (f"Desk presence: {pres.state}" + (" (dry run)" if dry else "")
+                      + f"\n{sit_line()}")[:127]
         icon.update_menu()
     pres.on_change = refresh
+
+    def notify(title, msg):
+        try:
+            icon.notify(msg, title)
+        except Exception as e:
+            log(f"notify failed: {e}")
+    pres.notify = notify
+
+    def open_visitors():
+        VISITORS.mkdir(exist_ok=True)
+        os.startfile(VISITORS)
 
     def quit_(icon_, _item):
         pres.stop.set()
@@ -344,17 +567,40 @@ def main():
 
     icon.menu = pystray.Menu(
         pystray.MenuItem(lambda _i: f"Status: {pres.state}", None, enabled=False),
+        pystray.MenuItem(sit_line, None, enabled=False),
         pystray.MenuItem("Pause 30 min", lambda: pres.pause(1800)),
         pystray.MenuItem(lambda _i: "Resume" if pres.paused_until else "Pause",
                          lambda: pres.resume() if pres.paused_until else pres.pause()),
         pystray.MenuItem("Webcam (OBS Virtual Camera)", lambda: pres.toggle_webcam(),
                          checked=lambda _i: pres.webcam_on),
-        pystray.MenuItem("Open log", lambda: __import__("os").startfile(LOG)),
+        pystray.MenuItem("Hand gestures (play/pause, next, previous)",
+                         lambda: pres.toggle_gestures(), checked=lambda _i: pres.gestures_on),
+        pystray.MenuItem("Visitor log", lambda: pres.toggle_visitors(),
+                         checked=lambda _i: pres.visitors_on),
+        pystray.MenuItem("Visitor photos", open_visitors),
+        pystray.MenuItem("Open log", lambda: os.startfile(LOG)),
         pystray.MenuItem("Quit", quit_),
     )
-    threading.Thread(target=pres.run, daemon=True).start()
+    def run_logged():
+        try:
+            pres.run()
+        except Exception:
+            import traceback
+            log("presence thread crashed:\n" + traceback.format_exc())
+            pres._set("camera offline")
+    threading.Thread(target=run_logged, daemon=True).start()
     icon.run()
 
 
 if __name__ == "__main__":
-    main()
+    # pythonw has no console: make every way of exiting visible in the log.
+    log(f"launch (pid {os.getpid()})")
+    try:
+        main()
+    except SystemExit as e:
+        log(f"exit: {e.code}")
+        raise
+    except BaseException:
+        import traceback
+        log("crashed:\n" + traceback.format_exc())
+        raise

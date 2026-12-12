@@ -1,8 +1,8 @@
-"""Shared pieces for desk presence: paths, settings, the OAK-D colour camera, face models.
+"""Shared pieces for desk presence: paths, settings, the OAK-D camera, face models.
 
-Privacy: frames are processed in memory and never saved. The only thing stored is
-face_db/me.npy (128-number face signatures from enroll.py), which stays on this PC
-and is gitignored.
+Privacy: frames are processed in memory. What is stored, all on this PC and gitignored:
+face_db/me.npy (128-number face signatures from enroll.py) and, if the visitor log is
+on, photos in visitors/ of unknown faces at your desk while you're away.
 """
 import json
 import time
@@ -16,7 +16,8 @@ MODELS = HERE / "models"
 FACE_DB = HERE / "face_db"
 EMB_FILE = FACE_DB / "me.npy"
 CONFIG = HERE / "config.json"
-STATE = HERE / "state.json"          # remembers tray toggles (webcam on/off)
+STATE = HERE / "state.json"          # remembers tray toggles + today's desk time
+VISITORS = HERE / "visitors"         # photos of unknown faces at the desk while you're away
 LOG = HERE / "presence.log"
 
 W, H = 960, 540                      # colour frame size used for detection
@@ -30,6 +31,17 @@ DEFAULTS = {
     "lock": True,              # lock Windows when you leave
     "displays_off": True,      # turn the displays off when you leave
     "wake_displays": True,     # turn them back on when it sees you
+    # sit timer
+    "sit_remind_min": 50,      # remind you to stand up after this long at the desk
+    "sit_repeat_min": 10,      # ...and again every this many minutes after that
+    "sit_break_s": 120,        # gone (no face, no input) this long = a break, timer resets
+    "sit_notify_watch": True,  # also buzz the StopWatch
+    # hand gestures (media keys)
+    "gesture_near_m": 0.45,    # a hand must be nearer than this (and 20 cm nearer than you)
+    # visitor log
+    "visitor_max_m": 1.0,      # an unknown face this close counts as "at your desk"
+    "visitor_max_score": 0.25, # ...and clearly not you (well below match_threshold)
+    "visitor_keep_days": 30,   # delete visitor photos older than this
 }
 
 
@@ -90,13 +102,17 @@ def match_score(emb_db: np.ndarray, e: np.ndarray) -> float:
 WEBCAM_W, WEBCAM_H, WEBCAM_FPS = 1280, 720, 30
 
 
-def oak_frames(fps: float, stall_s: float = 5.0, webcam_sink=None):
+DEPTH_FPS = 15
+
+
+def oak_frames(fps: float, stall_s: float = 5.0, webcam_sink=None, depth_sink=None):
     """Yield (bgr_frame, fx) from the OAK-D colour camera for face detection. Raises
     RuntimeError if the stream stalls, so callers can reconnect.
 
-    webcam_sink: optional callable(dai.ImgFrame). If given, a second, independent 720p30
-    stream is read on its own thread and handed to it (the virtual webcam). The face
-    stream never waits on it, and errors in the sink stay in that thread."""
+    Optional side streams, each read on its own thread so the face stream never waits
+    on them (errors in a sink stay in that thread):
+      webcam_sink(dai.ImgFrame)  - 720p30 NV12 colour, for the virtual webcam
+      depth_sink(np.ndarray)     - 15 fps depth in mm (uint16), for hand gestures"""
     import threading
     import depthai as dai
     with dai.Pipeline() as p:
@@ -104,10 +120,19 @@ def oak_frames(fps: float, stall_s: float = 5.0, webcam_sink=None):
         cam = p.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_A)
         q = cam.requestOutput((W, H), dai.ImgFrame.Type.BGR888i, fps=fps) \
                .createOutputQueue(maxSize=2, blocking=False)
-        wq = None
+        side = []                            # (queue, handler)
         if webcam_sink is not None:
             wq = cam.requestOutput((WEBCAM_W, WEBCAM_H), dai.ImgFrame.Type.NV12, fps=WEBCAM_FPS) \
                     .createOutputQueue(maxSize=2, blocking=False)
+            side.append((wq, webcam_sink))
+        if depth_sink is not None:
+            st = p.create(dai.node.StereoDepth).build(
+                autoCreateCameras=True, size=(640, 400), fps=DEPTH_FPS)
+            st.setExtendedDisparity(True)    # sees down to ~15 cm (a hand near the camera)
+            st.setSubpixel(False)
+            st.setLeftRightCheck(True)
+            dq = st.depth.createOutputQueue(maxSize=2, blocking=False)
+            side.append((dq, lambda f: depth_sink(f.getFrame())))
         try:
             fx = dev.readCalibration().getCameraIntrinsics(dai.CameraBoardSocket.CAM_A, W, H)[0][0]
         except Exception:
@@ -116,18 +141,18 @@ def oak_frames(fps: float, stall_s: float = 5.0, webcam_sink=None):
 
         done = threading.Event()
 
-        def pump():
+        def pump(sq, handler):
             while not done.is_set() and p.isRunning():
-                f = wq.tryGet()
+                f = sq.tryGet()
                 if f is None:
                     time.sleep(0.005)
                     continue
                 try:
-                    webcam_sink(f)           # raw dai.ImgFrame (NV12)
+                    handler(f)
                 except Exception:
-                    pass                     # sink handles/logs its own errors
-        t = threading.Thread(target=pump, daemon=True) if wq is not None else None
-        if t:
+                    pass                     # handlers deal with/log their own errors
+        threads = [threading.Thread(target=pump, args=a, daemon=True) for a in side]
+        for t in threads:
             t.start()
         try:
             last = time.time()
@@ -143,5 +168,5 @@ def oak_frames(fps: float, stall_s: float = 5.0, webcam_sink=None):
             raise RuntimeError("camera pipeline stopped")
         finally:
             done.set()
-            if t:
+            for t in threads:
                 t.join(timeout=2)

@@ -36,3 +36,4 @@ presence/face_db/
 presence/config.json
 presence/*.log
 presence/state.json
+presence/visitors/
