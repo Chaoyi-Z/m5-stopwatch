@@ -71,6 +71,13 @@ if __name__ == "__main__":
         sys.exit(0)
     ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\StopwatchDeskPresence")
     if ctypes.windll.kernel32.GetLastError() == 183:        # already running
+        if "--window" in sys.argv:       # desktop shortcut: ask the running copy to show it
+            k32 = ctypes.windll.kernel32
+            k32.OpenEventW.restype = ctypes.c_void_p
+            k32.SetEvent.argtypes = [ctypes.c_void_p]
+            ev = k32.OpenEventW(0x0002, False, "Local\\StopwatchDeskPresenceShow")
+            if ev:
+                k32.SetEvent(ev)
         sys.exit(0)
 
 import numpy as np
@@ -87,6 +94,8 @@ WATCH_NOTIFY = HERE.parent / "bridge" / "notify.json"    # the bridge buzzes the
 user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
 user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
 kernel32.SetThreadExecutionState.argtypes = [wt.DWORD]
+kernel32.CreateEventW.restype = wt.HANDLE
+kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
 kernel32.SetThreadExecutionState.restype = wt.DWORD
 
 HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER = 0xFFFF, 0x0112, 0xF170
@@ -1078,6 +1087,16 @@ def main():
             log("presence thread crashed:\n" + traceback.format_exc())
             pres._set("camera offline")
     threading.Thread(target=run_logged, daemon=True).start()
+
+    # The desktop shortcut (presence.py --window) signals this event when we're
+    # already running: show the window.
+    show_ev = kernel32.CreateEventW(None, False, False, "Local\\StopwatchDeskPresenceShow")
+
+    def wait_show():
+        while not pres.stop.is_set():
+            if kernel32.WaitForSingleObject(show_ev, 1000) == 0:
+                ui.put(win.show)
+    threading.Thread(target=wait_show, daemon=True).start()
     icon.run_detached()
     if "--window" in sys.argv:
         ui.put(win.show)

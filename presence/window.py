@@ -127,9 +127,14 @@ class PresenceWindow:
         w.resizable(False, False)
         w.protocol("WM_DELETE_WINDOW", self.hide)
         try:
-            from PIL import ImageTk
-            self._icon = ImageTk.PhotoImage(self.icon_image)
-            w.iconphoto(False, self._icon)
+            from pathlib import Path
+            ico = Path(__file__).resolve().parent / "desk_presence.ico"
+            if ico.exists():
+                w.iconbitmap(default=str(ico))
+            else:
+                from PIL import ImageTk
+                self._icon = ImageTk.PhotoImage(self.icon_image)
+                w.iconphoto(False, self._icon)
         except Exception:
             pass
 
