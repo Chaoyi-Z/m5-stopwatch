@@ -66,7 +66,13 @@ def _quit_by_user() -> bool:
     return False
 
 
+APP_ID = "Stopwatch.DeskPresence"      # own taskbar button/icon, not grouped with other pythonw apps
+
 if __name__ == "__main__":
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    except Exception:
+        pass
     if _quit_by_user():
         sys.exit(0)
     ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\StopwatchDeskPresence")
